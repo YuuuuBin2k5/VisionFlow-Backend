@@ -80,13 +80,18 @@ def sync_audio_assets():
     # 4. Upload to Cloudflare R2
     print("\n--- 3. SYNCING TO CLOUDFLARE R2 ---")
     try:
+        endpoint = os.environ.get("VISIONFLOW_OBJECT_STORE_ENDPOINT", "").strip()
+        bucket_name = os.environ.get("VISIONFLOW_OBJECT_STORE_BUCKET", "").strip()
+        access_key = os.environ.get("VISIONFLOW_OBJECT_STORE_ACCESS_KEY_ID", "").strip()
+        secret_key = os.environ.get("VISIONFLOW_OBJECT_STORE_SECRET_ACCESS_KEY", "").strip()
+        if not all((endpoint, bucket_name, access_key, secret_key)):
+            raise RuntimeError("OBJECT_STORE_CONFIGURATION_MISSING")
         s3 = boto3.client(
             "s3",
-            endpoint_url="https://ec302240fdb8cad9ae6c9b685f14eeec.r2.cloudflarestorage.com",
-            aws_access_key_id="fd28f47a855e5f2097d5f8c24c50da70",
-            aws_secret_access_key="c329293210d831c0bdba01f2434d86dab3eb23ab0a73f9b67819b7c3069cc9c6",
+            endpoint_url=endpoint,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
         )
-        bucket_name = "vision-flow"
 
         # Upload SFX
         for filename in SFX_SOURCES.keys():

@@ -10,8 +10,11 @@ $gitArgs = @("-c", "safe.directory=$($repoRoot.Replace('\', '/'))", "-C", $repoR
 if ($StagedOnly) {
   $files = git @gitArgs diff --cached --name-only --diff-filter=ACMRT
 } else {
-  $files = git @gitArgs ls-files
+  # Include untracked, non-ignored files so a secret cannot evade the local
+  # gate merely because the file has not been staged yet.
+  $files = git @gitArgs ls-files --cached --others --exclude-standard
 }
+$files = @($files | Sort-Object -Unique)
 
 $secretPatterns = [ordered]@{
   "telegram_bot_token" = "\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"
