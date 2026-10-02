@@ -62,4 +62,5 @@ production/.pilot_ground_truth/
 db/*.db
 db/*.sqlite*
 .runs_storage/
+tests/.tmp_phase*/
 

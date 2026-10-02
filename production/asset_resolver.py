@@ -466,6 +466,8 @@ class PexelsStockAdapter:
 
             except Exception as e:
                 logger.warning("Pexels request failed: %s", type(e).__name__)
+                if isinstance(e, RuntimeError) and str(e).startswith("PEXELS_"):
+                    raise
                 raise RuntimeError("PEXELS_REQUEST_FAILED") from None
 
         return []
@@ -779,6 +781,9 @@ class AssetResolver:
         Processes each VisualIntent in the VisualPlan, evaluates candidates across
         configured source priority, eliminates duplicates, and returns structured resolution.
         """
+        if self._v2_enabled(channel_profile):
+            return await self._resolve_visual_plan_v2(visual_plan, run_id, channel_profile)
+
         source_priority = config_loader.production_defaults.get(
             "source_priority",
             ["user_provided", "approved_scene_library", "approved_stock", "graphic_fallback"],
@@ -921,6 +926,236 @@ class AssetResolver:
             rights_blocker_count=rights_blocker_count,
             unresolved_count=unresolved_count,
             average_match_score=avg_match,
+            cache_hit=False,
+            resolved_at=datetime.now(timezone.utc),
+        )
+
+    @staticmethod
+    def _v2_enabled(channel_profile: Optional[Dict[str, Any]]) -> bool:
+        profile_value = (
+            channel_profile.get("asset_resolver_v2")
+            if isinstance(channel_profile, dict)
+            else getattr(channel_profile, "asset_resolver_v2", None)
+        )
+        if profile_value is not None:
+            return bool(profile_value)
+        return os.getenv("VISIONFLOW_ASSET_RESOLVER_V2", "").strip().lower() in {"1", "true", "yes", "on"}
+
+    async def _resolve_visual_plan_v2(
+        self,
+        visual_plan: VisualPlan,
+        run_id: str,
+        channel_profile: Optional[Dict[str, Any]] = None,
+    ) -> AssetResolutionResult:
+        """Run the internal federated pipeline and preserve legacy output models."""
+        from production.stock_pipeline import (
+            FederatedStockResolver,
+            OpenClipEmbeddingService,
+            NASAMediaProvider,
+            LibraryOfCongressProvider,
+            InternetArchiveProvider,
+            PexelsProvider,
+            PixabayProvider,
+            ResolverBudget,
+            WikimediaCommonsProvider,
+            global_rerank,
+            to_legacy_candidate,
+            write_credits_manifest,
+        )
+        from production.visual_verifier import GeminiVisualVerifier
+        from production.segment_intelligence import AssetPreprocessor, DefaultSegmentAnalyzer, SegmentConfig
+        from production.asset_library import JsonAssetLibrary
+        from production.asset_feedback import (
+            AssetDecisionAction,
+            AssetFeedbackRecord,
+            AssetFeedbackService,
+            JsonlAssetFeedbackRepository,
+            snapshot_from_candidate,
+        )
+
+        embedding_service = None
+        embedding_fallback_reason = None
+        try:
+            embedding_service = OpenClipEmbeddingService()
+        except ModuleNotFoundError as exc:
+            embedding_fallback_reason = "MODEL_NOT_INSTALLED"
+            logger.warning("Asset Resolver V2 visual model unavailable; lexical fallback active: %s", type(exc).__name__)
+        except Exception as exc:
+            embedding_fallback_reason = "MODEL_LOAD_FAILED"
+            logger.warning("Asset Resolver V2 visual model unavailable; lexical fallback active: %s", type(exc).__name__)
+        budget = ResolverBudget.from_env()
+        providers = [
+            PexelsProvider(api_key=getattr(self.stock_adapter, "api_key", ""), timeout_sec=budget.provider_timeout_sec),
+            PixabayProvider(timeout_sec=budget.provider_timeout_sec),
+        ]
+        profile_value = lambda name, default=False: (
+            channel_profile.get(name, default)
+            if isinstance(channel_profile, dict)
+            else getattr(channel_profile, name, default)
+        )
+        if profile_value("wikimedia_enabled"):
+            providers.append(WikimediaCommonsProvider(timeout_sec=budget.provider_timeout_sec))
+        if profile_value("nasa_enabled"):
+            providers.append(NASAMediaProvider(timeout_sec=budget.provider_timeout_sec))
+        if profile_value("loc_enabled"):
+            providers.append(LibraryOfCongressProvider(timeout_sec=budget.provider_timeout_sec))
+        if profile_value("internet_archive_enabled"):
+            providers.append(InternetArchiveProvider(timeout_sec=budget.provider_timeout_sec))
+        is_yuubin = profile_value("id", "") == "goc_chiem_nghiem_yuubin"
+        vlm_enabled = bool(profile_value("vlm_enabled", budget.vlm_enabled))
+        visual_verifier = None
+        vlm_fallback_reason = None
+        if vlm_enabled:
+            try:
+                verifier = GeminiVisualVerifier()
+                if verifier.available:
+                    visual_verifier = verifier
+                else:
+                    vlm_fallback_reason = "VLM_API_KEY_MISSING"
+            except ModuleNotFoundError:
+                vlm_fallback_reason = "VLM_DEPENDENCY_MISSING"
+            except Exception as exc:
+                vlm_fallback_reason = f"VLM_INIT_FAILED:{type(exc).__name__}"
+        segment_enabled = bool(profile_value("segment_intelligence_enabled", False))
+        asset_library_enabled = bool(profile_value("asset_library_enabled", False))
+        asset_feedback_enabled = bool(profile_value("asset_feedback_enabled", False))
+        feedback_service = (
+            AssetFeedbackService(JsonlAssetFeedbackRepository())
+            if asset_feedback_enabled else None
+        )
+        segment_config = SegmentConfig.from_env()
+        federation = FederatedStockResolver(
+            providers,
+            embedding_service=embedding_service,
+            budget=budget,
+            embedding_fallback_reason=embedding_fallback_reason,
+            visual_verifier=visual_verifier,
+            vlm_enabled=vlm_enabled,
+            vlm_fallback_reason=vlm_fallback_reason,
+            segment_analyzer=DefaultSegmentAnalyzer(segment_config) if segment_enabled else None,
+            asset_preprocessor=AssetPreprocessor(segment_config) if segment_enabled else None,
+            segment_intelligence_enabled=segment_enabled,
+            asset_library=JsonAssetLibrary() if asset_library_enabled else None,
+        )
+        results = await asyncio.gather(
+            *(
+                federation.candidates_for_intent(
+                    intent,
+                    per_query=20,
+                    prefer_real_evidence=is_yuubin,
+                )
+                for intent in visual_plan.intents
+            )
+        )
+        groups = [items for items, _ in results]
+        selected_items = global_rerank(
+            groups,
+            visual_plan.intents,
+            channel_profile_id=str(profile_value("id", "")),
+        )
+        resolutions: List[SceneAssetResolution] = []
+        match_scores: List[float] = []
+        selected_for_credits = []
+        for intent, selected, (candidates, diagnostics) in zip(visual_plan.intents, selected_items, results):
+            if selected is None:
+                fallback = self._create_graphic_fallback_candidate(intent)
+                resolutions.append(SceneAssetResolution(
+                    scene_id=intent.scene_id, shot_order=intent.shot_order, intent_id=intent.id,
+                    selected_candidate=fallback, alternate_candidates=[], is_unresolved=True,
+                    warnings=["No eligible federated stock footage; explanatory graphic used."],
+                    retrieval_diagnostics=diagnostics,
+                ))
+                continue
+            materialized_url = None
+            attempted: Set[tuple[str, str]] = set()
+            for finalist in [selected, *candidates]:
+                identity = (finalist.provider, finalist.provider_asset_id)
+                if identity in attempted:
+                    continue
+                attempted.add(identity)
+                try:
+                    _, materialized_url = await federation.materialize_finalist(
+                        finalist, run_id, intent.scene_id, visual_intent=intent,
+                    )
+                    selected = finalist
+                    break
+                except Exception as exc:
+                    diagnostics["provider_errors"].append(
+                        f"FINALIST_MATERIALIZATION:{finalist.provider}:{type(exc).__name__}"
+                    )
+                    logger.warning(
+                        "Finalist materialization failed for %s:%s: %s",
+                        finalist.provider, finalist.provider_asset_id, type(exc).__name__,
+                    )
+            legacy = to_legacy_candidate(selected, materialized_url=materialized_url)
+            materialization_failed = materialized_url is None
+            if materialized_url is None:
+                legacy.media_url = None
+                legacy.renderable = False
+                legacy.preview_error = "FINALIST_MATERIALIZATION_FAILED"
+            alternates = [to_legacy_candidate(item) for item in candidates if item is not selected][:3]
+            match_scores.append(legacy.composite_score)
+            if not materialization_failed:
+                selected_for_credits.append((intent.scene_id, selected))
+            if feedback_service is not None:
+                try:
+                    feedback_service.record(AssetFeedbackRecord(
+                        visual_intent_id=intent.id,
+                        asset_candidate_id=f"{selected.provider}:{selected.provider_asset_id}",
+                        video_id=run_id,
+                        scene_id=intent.scene_id,
+                        action=AssetDecisionAction.SELECTED,
+                        provider=selected.provider,
+                        visual_role=intent.visual_role,
+                        content_bucket=_asset_feedback_content_bucket(intent),
+                        evidence_status=selected.evidence_status.value,
+                        story_position="hook" if intent.shot_order == 1 else "body",
+                        candidate_type=selected.media_type,
+                        snapshot=snapshot_from_candidate(selected, diagnostics),
+                    ))
+                    diagnostics["asset_feedback_recorded"] = True
+                except Exception as exc:
+                    diagnostics["asset_feedback_recorded"] = False
+                    diagnostics["asset_feedback_error"] = type(exc).__name__
+                    logger.warning("Asset feedback snapshot failed without blocking render: %s", type(exc).__name__)
+            logger.info(
+                "Asset V2 selected scene=%s queries=%s providers=%s count=%s provider=%s "
+                "lexical=%.3f visual=%.3f quality=%.3f duplicate_penalty=%.3f final=%.3f",
+                intent.scene_id, diagnostics["queries_generated"], diagnostics["providers_searched"],
+                diagnostics["candidate_count"], selected.provider, selected.lexical_score,
+                selected.visual_similarity, selected.quality_score, selected.duplicate_penalty,
+                selected.final_score,
+            )
+            sequence_trace = selected.decision_trace.get("global_sequence", {})
+            if sequence_trace:
+                logger.info(
+                    "Asset V2 global sequence scene=%s local=%.3f adjustment=%.3f rationale=%s",
+                    intent.scene_id,
+                    sequence_trace.get("local_relevance", 0.0),
+                    sequence_trace.get("global_sequence_adjustment", 0.0),
+                    sequence_trace.get("rationale", []),
+                )
+            resolutions.append(SceneAssetResolution(
+                scene_id=intent.scene_id, shot_order=intent.shot_order, intent_id=intent.id,
+                selected_candidate=legacy, alternate_candidates=alternates,
+                warnings=["Finalist materialization failed; no renderer asset produced."] if materialization_failed else [],
+                is_unresolved=materialization_failed,
+                retrieval_diagnostics={**diagnostics, "selected_provider": selected.provider},
+            ))
+            if selected.decision_trace:
+                resolutions[-1].retrieval_diagnostics["segment_decision_trace"] = selected.decision_trace
+                resolutions[-1].retrieval_diagnostics["asset_decision_trace"] = selected.decision_trace
+        manifest_path = write_credits_manifest(run_id, selected_for_credits)
+        for resolution in resolutions:
+            resolution.retrieval_diagnostics["credits_manifest"] = str(manifest_path)
+        resolved = len([item for item in resolutions if item.selected_candidate and not item.is_unresolved])
+        return AssetResolutionResult(
+            run_id=run_id,
+            resolutions=resolutions,
+            visual_coverage_ratio=resolved / max(1, len(resolutions)),
+            duplicate_count=sum(bool(item and item.duplicate_penalty) for item in selected_items),
+            unresolved_count=len(resolutions) - resolved,
+            average_match_score=round(sum(match_scores) / max(1, len(match_scores)), 3),
             cache_hit=False,
             resolved_at=datetime.now(timezone.utc),
         )
@@ -1078,3 +1313,17 @@ class AssetResolver:
 
 # Global singleton accessor
 asset_resolver = AssetResolver()
+
+
+def _asset_feedback_content_bucket(intent: VisualIntent) -> str:
+    text = " ".join([
+        intent.description, intent.search_query_en, intent.setting or "",
+        *intent.subjects, *intent.actions,
+    ]).lower()
+    if any(term in text for term in ("artifact", "archaeolog", "ancient", "histor", "tomb", "inscription")):
+        return "history_archaeology"
+    if any(term in text for term in ("space", "astronomy", "planet", "nasa", "galaxy")):
+        return "space_astronomy"
+    if any(term in text for term in ("science", "dna", "fossil", "geology", "laboratory")):
+        return "science"
+    return "general"

@@ -1,0 +1,4 @@
+# Isolated Phase 9 benchmark dependencies. The workflow installs CPU PyTorch
+# from the official PyTorch wheel index before reading this file.
+-r services/control-plane/requirements.txt
+open_clip_torch>=2.32,<4

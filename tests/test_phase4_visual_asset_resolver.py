@@ -23,13 +23,11 @@ Validates:
 
 from __future__ import annotations
 
-import asyncio
 import os
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
-
-import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ["VISIONFLOW_USE_DEV_REPOSITORIES"] = "1"
 
@@ -37,28 +35,27 @@ from production.contracts import (
     AssetCandidate,
     AutoVideoRequest,
     InputMode,
-    ProductionRun,
-    ProductionStageRun,
     RightsState,
     SceneNarration,
     ScriptPlan,
+    SourceAssetRecord,
     SourceInput,
     SourceKind,
     SourceSceneRecord,
     VisualIntent,
     VisualPlan,
     VisualRole,
-    WatermarkState,
 )
-from production.visual_planner import LocalVisualPlannerProvider, VisualPlanner, visual_planner
+from production.visual_planner import LocalVisualPlannerProvider, VisualPlanner
 from production.asset_resolver import (
     CandidateScorer,
     PexelsStockAdapter,
     RightsGuard,
-    THEMATIC_STOCK_CATALOG,
     asset_resolver,
 )
 from production.orchestrator import orchestrator
+from production.embedding_service import embedding_service
+from production.repositories.source_repository import DevelopmentSceneRepository, DevelopmentSourceRepository
 
 
 class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
@@ -67,6 +64,52 @@ class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
         self.planner = VisualPlanner(LocalVisualPlannerProvider())
         self.resolver = asset_resolver
         self.scorer = CandidateScorer()
+
+        # The integration suite must never inherit the developer's persisted
+        # scene library or call live media providers. Keep the production
+        # singletons, but replace their external boundaries for each test.
+        self._temporary_storage = tempfile.TemporaryDirectory(prefix="visionflow-phase4-")
+        self.addCleanup(self._temporary_storage.cleanup)
+        self._original_scene_repo = self.resolver.scene_repo
+        self._original_source_repo = self.resolver.source_repo
+        storage_root = Path(self._temporary_storage.name)
+        self.resolver.scene_repo = DevelopmentSceneRepository(storage_root / "scenes")
+        self.resolver.source_repo = DevelopmentSourceRepository(storage_root / "sources")
+        self.addCleanup(self._restore_resolver_repositories)
+
+        self._embedding_patch = patch.object(embedding_service, "search_scenes", return_value=[])
+        self._embedding_patch.start()
+        self.addCleanup(self._embedding_patch.stop)
+
+        self._stock_patch = patch.object(
+            self.resolver.stock_adapter,
+            "search_stock",
+            new=AsyncMock(side_effect=self._fixture_stock_search),
+        )
+        self._stock_patch.start()
+        self.addCleanup(self._stock_patch.stop)
+
+        self._thumbnail_patch = patch(
+            "production.thumbnail_generator.thumbnail_generator.generate_thumbnails",
+            return_value=[],
+        )
+        self._thumbnail_patch.start()
+        self.addCleanup(self._thumbnail_patch.stop)
+
+        self._tts_environment_patch = patch.dict(
+            os.environ,
+            {"VISIONFLOW_ALLOW_TEST_TTS": "1"},
+        )
+        self._tts_environment_patch.start()
+        self.addCleanup(self._tts_environment_patch.stop)
+
+    def _restore_resolver_repositories(self):
+        self.resolver.scene_repo = self._original_scene_repo
+        self.resolver.source_repo = self._original_source_repo
+
+    async def _fixture_stock_search(self, query, limit=6, prefer_portrait=True):
+        del prefer_portrait
+        return self.resolver.stock_adapter._match_thematic_catalog(query, limit)
 
     # -----------------------------------------------------------------------
     # 1. Vietnamese Narration to English Visual Intent
@@ -269,27 +312,31 @@ class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(score_relaxed, 0.50)
 
     # -----------------------------------------------------------------------
-    # 8. Pexels 429 Backoff and Fallback
+    # 8. Pexels 429 Backoff and Explicit Failure
     # -----------------------------------------------------------------------
-    async def test_pexels_429_backoff_and_fallback(self):
+    async def test_pexels_429_backoff_is_explicitly_unavailable(self):
         adapter = PexelsStockAdapter(api_key="real_fake_key")
         mock_response = MagicMock()
         mock_response.status_code = 429
 
-        with patch("requests.get", return_value=mock_response):
-            results = await adapter.search_stock("bamboo craft", limit=2)
-            self.assertGreater(len(results), 0)
-            self.assertEqual(results[0].rights_state, RightsState.APPROVED_STOCK)
-            self.assertEqual(results[0].provenance["origin"], "thematic_stock_catalog")
+        with patch("requests.get", return_value=mock_response), patch(
+            "production.asset_resolver.asyncio.sleep",
+            new=AsyncMock(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "PEXELS_RATE_LIMITED"):
+                await adapter.search_stock("bamboo craft", limit=2)
 
     # -----------------------------------------------------------------------
-    # 9. Pexels Empty Search Fallback
+    # 9. Pexels Empty Search Is Empty (Never Fabricated)
     # -----------------------------------------------------------------------
-    async def test_pexels_empty_search_fallback(self):
-        adapter = PexelsStockAdapter()
-        # Empty or nonsense query degrades gracefully
-        results = await adapter.search_stock("xyz123_nonexistent_token_456", limit=2)
-        self.assertGreaterEqual(len(results), 1)
+    async def test_pexels_empty_search_returns_no_fabricated_results(self):
+        adapter = PexelsStockAdapter(api_key="valid_looking_key")
+        adapter._cache.pop("pex:xyz123_nonexistent_token_456:2:True", None)
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"videos": []}
+        with patch("requests.get", return_value=response), patch.object(adapter, "_save_cache"):
+            results = await adapter.search_stock("xyz123_nonexistent_token_456", limit=2)
+        self.assertEqual([], results)
 
     # -----------------------------------------------------------------------
     # 10. Broken Media Rejection
@@ -358,6 +405,12 @@ class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
             description="Bamboo craft in artisan workshop",
             keyframes=["/static/user_thumb.jpg"],
         )
+        self.resolver.source_repo.save(SourceAssetRecord(
+            id=user_source.source_id,
+            source_type="video",
+            fingerprint="fp_source_user_01",
+            rights_state=RightsState.OWNED,
+        ))
         self.resolver.scene_repo.save(user_scene)
 
         vp = VisualPlan(
@@ -464,14 +517,11 @@ class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
     # -----------------------------------------------------------------------
     # 16. Asset Cache Reuse and Invalidation
     # -----------------------------------------------------------------------
-    async def test_asset_cache_reuse_and_invalidation(self):
-        adapter = PexelsStockAdapter()
-        query = "pottery clay spinning wheel"
-        cands1 = await adapter.search_stock(query, limit=2)
-        cands2 = await adapter.search_stock(query, limit=2)
-        # Second call returns from cache
-        self.assertEqual(len(cands1), len(cands2))
-        self.assertEqual(cands1[0].asset_id, cands2[0].asset_id)
+    async def test_missing_pexels_key_is_explicitly_unavailable(self):
+        adapter = PexelsStockAdapter(api_key="")
+        adapter.api_key = ""
+        with self.assertRaisesRegex(RuntimeError, "PEXELS_NOT_CONFIGURED"):
+            await adapter.search_stock("pottery clay spinning wheel", limit=2)
 
     # -----------------------------------------------------------------------
     # 17. Provider Timeout Resilience
@@ -479,10 +529,10 @@ class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
     async def test_provider_timeout_resilience(self):
         adapter = PexelsStockAdapter(api_key="valid_looking_key")
         with patch("requests.get", side_effect=TimeoutError("Network timeout")):
-            # Timeout must not crash pipeline, degrades to thematic library
-            cands = await adapter.search_stock("waterfall mountain", limit=2)
-            self.assertGreaterEqual(len(cands), 1)
-            self.assertEqual(cands[0].provenance["origin"], "thematic_stock_catalog")
+            # Provider failure is explicit; the resolver isolates it and can
+            # continue with another configured provider. No stock is fabricated.
+            with self.assertRaisesRegex(RuntimeError, "PEXELS_REQUEST_FAILED"):
+                await adapter.search_stock("waterfall mountain", limit=2)
 
     # -----------------------------------------------------------------------
     # 18. Source Diversity Consecutive Penalty

@@ -1,0 +1,209 @@
+version: 1
+feature_flag: VISIONFLOW_ASSET_RESOLVER_V2
+default_enabled: false
+stock_candidates_per_query: 20
+max_queries_per_intent: 5
+max_candidates_per_query: 20
+stage_a_candidate_limit: 30
+stage_b_top_k: 5
+max_frames_per_candidate: 3
+provider_timeout_sec: 12
+query_expander_version: safe-v1
+preprocessing_version: rgb-center-frame-v1
+provider_cache_version: stock-provider-v2
+visual_embedding:
+  implementation: open_clip
+  model_id: ViT-B-32
+  checkpoint: laion2b_s34b_b79k
+  allowlist:
+    - model_id: ViT-B-32
+      checkpoint: laion2b_s34b_b79k
+  license_note: "OpenCLIP code is MIT; verify the selected checkpoint/model-card terms before production deployment."
+pixabay:
+  cache_ttl_seconds: 86400
+  download_policy: finalists_only
+  permanent_hotlink: false
+phase2:
+  authoritative_evidence_sourcing: feature_flagged
+  wikimedia_enabled_by_default: false
+  nasa_enabled_by_default: false
+  license_gate:
+    automated_allowlist:
+      - Public Domain
+      - CC0
+      - CC BY
+    manual_review:
+      - CC BY-SA
+      - GFDL
+      - custom_or_unknown
+  high_misleading_evidence_risk_auto_select: false
+phase2_5:
+  vlm_enabled: false
+  vlm_top_k: 3
+  vlm_timeout_sec: 20
+  max_vlm_calls_per_video: 24
+  role: finalist_verification_only
+  default_provider: gemini
+  default_model: gemini-2.5-flash
+phase3:
+  segment_intelligence_enabled: false
+  short_clip_threshold_sec: 9
+  max_segments_per_asset: 6
+  max_frames_per_segment: 3
+  segment_min_duration: 1.5
+  segment_max_duration: 6
+  ffmpeg_timeout_sec: 60
+  long_clip_scene_detector: optional_pyscenedetect
+  scene_detector_fallback: uniform_temporal_windows
+phase3_5:
+  historical_archive_providers: feature_flagged
+  loc_enabled_by_default: false
+  internet_archive_enabled_by_default: false
+  internet_archive_allowlisted_collections: []
+  max_candidates_per_query: 25
+  max_download_bytes: 262144000
+  provider_timeout_sec: 12
+  derivative_policy: prefer_bounded_derivatives
+  rights_policy: centralized_license_gate
+phase4:
+  optimizer: bounded_beam_search_v1
+  beam_width: 24
+  candidates_per_shot: 8
+  exact_asset_reuse: reject_unless_explicit_object_callback
+  provider_concentration: soft_signal
+  creator_repetition: soft_signal
+  evidence_priority: preserve_strong_real_evidence
+phase5:
+  asset_library_enabled_by_default: false
+  yuubin_asset_library_enabled: true
+  storage_backend: durable_json_small_corpus
+  storage_path_env: VISIONFLOW_ASSET_LIBRARY_PATH
+  local_reuse_min_score: 0.72
+  vector_search: brute_force_cosine
+  pgvector_added: false
+  embedding_compatibility:
+    - model_id
+    - model_revision
+    - preprocessing_version
+    - dimensions
+  recent_reuse_penalty: enabled
+  exact_real_evidence_reuse: allowed
+  uncertain_rights_revalidation: required
+phase6:
+  asset_feedback_enabled_by_default: false
+  storage: append_only_jsonl
+  feedback_path_env: VISIONFLOW_ASSET_FEEDBACK_PATH
+  ranking_config_path_env: VISIONFLOW_RANKING_CONFIG_PATH
+  human_rating_range: [0, 3]
+  minimum_labelled_samples_for_tuning: 20
+  auto_apply_weight_recommendations: false
+  youtube_analytics_role: secondary_metadata_only
+  ranking_config_version_required: true
+phase7:
+  mode: offline_controlled_canary_gate
+  minimum_reviewed_intents: 20
+  require_visual_embedding_active: true
+  require_phase2_decision_valid: true
+  require_zero_provider_errors: true
+  require_zero_rights_problem_rate: true
+  require_zero_misleading_evidence_rate: true
+  top1_relevance_tolerance: 0.10
+  top3_usable_tolerance: 0.0
+  max_wrong_era_rate: 0.10
+  max_generic_visual_rate: 0.35
+  max_near_duplicate_rate: 0.25
+  auto_launch_canary: false
+  auto_publish: false
+phase8:
+  mode: real_evidence_acquisition
+  require_open_clip: true
+  require_torch: true
+  require_pexels_credentials: true
+  require_pixabay_credentials: true
+  require_ffmpeg: true
+  require_ffprobe: true
+  allow_lexical_fallback_benchmark: false
+  auto_launch_canary: false
+  auto_publish: false
+phase9:
+  runtime: github_actions_manual
+  python_version: "3.12"
+  embedding_compute: cpu
+  dependency_manifest: requirements-asset-benchmark.txt
+  isolate_from_control_plane_image: true
+  separate_blind_and_private_artifacts: true
+  auto_render: false
+  auto_publish: false
+phase10:
+  manual_trigger_only: true
+  repository_permissions: contents_read
+  step_scoped_provider_secrets: true
+  sha_pinned_actions: true
+  separate_blind_and_private_artifacts: true
+  forbid_render_and_publish_commands: true
+  forbid_literal_object_storage_credentials: true
+phase11:
+  mode: selective_release_scope
+  exclude_runtime_logs: true
+  exclude_pilot_reports: true
+  staged_scope_guard_required: true
+  staged_secret_scan_required: true
+  independent_security_rollback_boundary: true
+phase12:
+  mode: human_review_evidence_integrity
+  require_complete_review: true
+  reject_duplicate_candidate_ids: true
+  reject_unknown_candidate_ids: true
+  require_intent_match: true
+  strict_review_value_validation: true
+  auto_fill_missing_ratings: false
+  auto_launch_canary: false
+  auto_publish: false
+phase13:
+  mode: deterministic_integration_isolation
+  temporary_test_repositories: true
+  live_provider_calls_in_integration_tests: false
+  deterministic_tts_in_integration_tests: true
+  production_behavior_changed: false
+phase14:
+  mode: benchmark_evidence_chain
+  benchmark_id_algorithm: sha256_canonical_snapshot_v1
+  bind_blind_and_private_artifacts: true
+  bind_every_review_row: true
+  digital_signature_enabled: false
+  auto_launch_canary: false
+  auto_publish: false
+phase15:
+  mode: pre_distribution_bundle_gate
+  validate_private_metadata: true
+  validate_blind_json: true
+  validate_blind_csv: true
+  require_exact_candidate_set: true
+  require_unlabelled_packet: true
+  forbid_internal_fields_in_blind_schema: true
+  auto_launch_canary: false
+  auto_publish: false
+phase16:
+  mode: reproducible_readiness_receipt
+  decision_contract_version: asset-canary-readiness-v4
+  hash_review_file_bytes: true
+  hash_metadata_file_bytes: true
+  bind_threshold_snapshot: true
+  include_timestamp_in_decision_id: false
+  auto_launch_canary: false
+  auto_publish: false
+phase17:
+  mode: semantic_mismatch_safety_gate
+  max_top1_wrong_entity_rate: 0.0
+  max_top1_wrong_action_rate: 0.0
+  report_overall_wrong_entity_rate: true
+  report_overall_wrong_action_rate: true
+  auto_launch_canary: false
+  auto_publish: false
+phase18:
+  mode: selected_candidate_usability_floor
+  usable_relevance_rating_minimum: 2
+  minimum_top1_usable_rate: 0.90
+  compare_top3_against_legacy: true
+  auto_launch_canary: false
+  auto_publish: false

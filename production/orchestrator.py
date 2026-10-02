@@ -649,10 +649,14 @@ class ProductionOrchestrator:
             await self._run_stage_idempotent(run_id, "visual_planning", vp_payload, 70)
 
             # 11. Asset Resolution (REAL)
+            asset_profile = chan_prof
+            if asset_profile is None and run.request.channel_profile_id:
+                from production.channel_profile import channel_profile_registry
+                asset_profile = channel_profile_registry.get_profile(run.request.channel_profile_id).model_dump(mode="json")
             resolution_result = await asset_resolver.resolve_visual_plan(
                 visual_plan=visual_plan,
                 user_sources=run.request.sources,
-                channel_profile=chan_prof,
+                channel_profile=asset_profile,
                 run_id=run_id,
             )
             run.resolved_assets = resolution_result
@@ -1026,6 +1030,9 @@ class ProductionOrchestrator:
         self.invalidate_for_change(run_id, "visuals_changed")
 
         chan_prof = getattr(run.request, "channel_profile", None)
+        if chan_prof is None and run.request.channel_profile_id:
+            from production.channel_profile import channel_profile_registry
+            chan_prof = channel_profile_registry.get_profile(run.request.channel_profile_id).model_dump(mode="json")
         resolution_result = await asset_resolver.resolve_visual_plan(
             visual_plan=scoped_visual_plan,
             user_sources=run.request.sources,

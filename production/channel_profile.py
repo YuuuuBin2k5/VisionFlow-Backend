@@ -38,6 +38,15 @@ class ChannelProfile(BaseModel):
     source_preference: str = "USER_THEN_SCENE"
     stock_permission: bool = True
     generated_media_permission: bool = True
+    asset_resolver_v2: bool = False
+    wikimedia_enabled: bool = False
+    nasa_enabled: bool = False
+    vlm_enabled: bool = False
+    segment_intelligence_enabled: bool = False
+    loc_enabled: bool = False
+    internet_archive_enabled: bool = False
+    asset_library_enabled: bool = False
+    asset_feedback_enabled: bool = False
     auto_publish_enabled: bool = False  # Invariant: Safety default remains False
 
 
@@ -62,6 +71,10 @@ BUILTIN_CHANNEL_PROFILES: List[ChannelProfile] = [
         caption_style="cinematic_yellow",
         music_level=0.15,
         visual_pacing="reflective",
+        asset_resolver_v2=True,
+        wikimedia_enabled=True,
+        nasa_enabled=True,
+        asset_library_enabled=True,
         auto_publish_enabled=False,
     ),
     ChannelProfile(
