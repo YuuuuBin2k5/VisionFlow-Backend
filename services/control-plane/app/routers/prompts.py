@@ -190,7 +190,7 @@ def _authorized_registry(
 ) -> PromptRegistry:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.PROMPT_MANAGE
+            identity.subject, organization_id, Permission.PROMPT_MANAGE, identity.email
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc

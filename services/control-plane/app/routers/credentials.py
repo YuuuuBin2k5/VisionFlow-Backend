@@ -80,7 +80,7 @@ class ResolvedProviderCredentialResponse(BaseModel):
 def _authorize(session: Session, identity: VerifiedIdentity, organization_id: uuid.UUID) -> None:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.CREDENTIAL_MANAGE
+            identity.subject, organization_id, Permission.CREDENTIAL_MANAGE, identity.email
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization credential permission denied") from exc

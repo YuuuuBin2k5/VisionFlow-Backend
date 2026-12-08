@@ -160,7 +160,7 @@ def list_video_vault_assets(
         total_byte_size += asset.byte_size or 0
         wf_state = wf_run.state if wf_run else "UNKNOWN"
 
-        if wf_state in ("FAILED", "CANCELLED"):
+        if wf_state in ("FAILED", "CANCELED", "CANCELLED"):
             failed_or_cancelled_count += 1
         elif wf_state in ("RENDERED", "APPROVAL_PENDING", "APPROVED", "PUBLISHING", "PUBLISHED"):
             rendered_count += 1
@@ -172,13 +172,16 @@ def list_video_vault_assets(
         ext_url = None
         if pub_attempt:
             ext_url = pub_attempt.external_url
-            if pub_attempt.state == "published" or ext_url:
+            if pub_attempt.state in ("succeeded", "published") or ext_url:
                 pub_state = "published"
                 published_count += 1
             elif pub_attempt.state == "failed":
                 pub_state = "failed"
-            elif pub_attempt.state in ("requested", "claimed", "uploading"):
+            elif pub_attempt.state in ("pending", "requested", "claimed", "uploading"):
                 pub_state = "pending_review"
+        elif wf_state == "PUBLISHED":
+            pub_state = "published"
+            published_count += 1
 
         # Tách tiêu đề, mô tả SEO và hashtags từ project hoặc manifest
         manifest = wf_run.prompt_manifest if wf_run else {}
@@ -213,7 +216,7 @@ def list_video_vault_assets(
                 download_url = ticket.download_url
             except Exception as err:
                 logger.warning("Error generating presigned URL for asset %s: %s", asset.id, err)
-                download_url = f"https://ec302240fdb8cad9ae6c9b685f14eeec.r2.cloudflarestorage.com/vision-flow/{asset.object_key.split('?')[0]}"
+                download_url = ""
 
         # Phân loại filter
         if state_filter:
@@ -222,7 +225,7 @@ def list_video_vault_assets(
                 continue
             if norm_filter == "rendered" and wf_state not in ("RENDERED", "APPROVAL_PENDING", "APPROVED"):
                 continue
-            if norm_filter == "failed" and wf_state not in ("FAILED", "CANCELLED"):
+            if norm_filter == "failed" and wf_state not in ("FAILED", "CANCELED", "CANCELLED"):
                 continue
 
         items.append(
@@ -260,46 +263,36 @@ def list_video_vault_assets(
     )
 
 
-@router.delete(
-    "/organizations/{organization_id}/video-vault/{asset_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-def delete_video_vault_asset(
-    organization_id: uuid.UUID,
-    asset_id: uuid.UUID,
-    identity: VerifiedIdentity = Depends(require_identity),
-    session: Session = Depends(get_session),
-) -> None:
-    """Xóa một video asset khỏi Cloud Vault (Xóa DB MediaAsset + R2 file)."""
-    _authorize(session, identity, organization_id, Permission.WORKFLOW_DELETE)
+def _ensure_assets_deletable(session: Session, assets: list[MediaAsset]) -> None:
+    """Block deleting media exports linked to approved or actively publishing workflows."""
+    workflow_ids = sorted({a.workflow_run_id for a in assets if a.workflow_run_id is not None})
+    if not workflow_ids:
+        return
 
-    asset = session.scalar(
-        select(MediaAsset).where(
-            MediaAsset.id == asset_id,
-            MediaAsset.organization_id == organization_id,
+    locked_state = session.scalar(
+        select(WorkflowRun.state).where(
+            WorkflowRun.id.in_(workflow_ids),
+            WorkflowRun.state.in_(("APPROVED", "PUBLISHING")),
         )
     )
-    if asset is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video asset not found")
-
-    object_key = asset.object_key
-
-    try:
-        _delete_r2_object(object_key)
-    except Exception as err:
-        logger.exception("Failed to delete R2 object for asset %s", asset_id)
+    if locked_state is not None:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloud object could not be deleted; database record was preserved",
-        ) from err
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete video asset while its workflow is approved or publishing is in progress",
+        )
 
-    # Xóa các bản ghi liên quan trong publish_approvals để tránh vi phạm khóa ngoại RESTRICT
-    session.execute(
-        delete(PublishApproval).where(PublishApproval.export_asset_id == asset_id)
+    active_attempt = session.scalar(
+        select(PublicationAttempt.id).where(
+            PublicationAttempt.workflow_run_id.in_(workflow_ids),
+            PublicationAttempt.state.in_(("pending", "requested", "claimed", "uploading")),
+        )
     )
+    if active_attempt is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete video asset while a publication attempt is active",
+        )
 
-    session.delete(asset)
-    session.commit()
 
 @router.delete(
     "/organizations/{organization_id}/video-vault/bulk",
@@ -335,6 +328,7 @@ def bulk_delete_video_vault_assets(
             detail={"message": "One or more video assets were not found", "missing_ids": missing_ids},
         )
 
+    _ensure_assets_deletable(session, assets)
     object_keys = [a.object_key for a in assets]
     asset_ids = [a.id for a in assets]
 
@@ -358,3 +352,46 @@ def bulk_delete_video_vault_assets(
     session.commit()
 
     return BulkDeleteVideoVaultResponse(deleted_ids=asset_ids, deleted_count=len(asset_ids))
+
+
+@router.delete(
+    "/organizations/{organization_id}/video-vault/{asset_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_video_vault_asset(
+    organization_id: uuid.UUID,
+    asset_id: uuid.UUID,
+    identity: VerifiedIdentity = Depends(require_identity),
+    session: Session = Depends(get_session),
+) -> None:
+    """Xóa một video asset khỏi Cloud Vault (Xóa DB MediaAsset + R2 file)."""
+    _authorize(session, identity, organization_id, Permission.WORKFLOW_DELETE)
+
+    asset = session.scalar(
+        select(MediaAsset).where(
+            MediaAsset.id == asset_id,
+            MediaAsset.organization_id == organization_id,
+        )
+    )
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video asset not found")
+
+    _ensure_assets_deletable(session, [asset])
+    object_key = asset.object_key
+
+    try:
+        _delete_r2_object(object_key)
+    except Exception as err:
+        logger.exception("Failed to delete R2 object for asset %s", asset_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Cloud object could not be deleted; database record was preserved",
+        ) from err
+
+    # Xóa các bản ghi liên quan trong publish_approvals để tránh vi phạm khóa ngoại RESTRICT
+    session.execute(
+        delete(PublishApproval).where(PublishApproval.export_asset_id == asset_id)
+    )
+
+    session.delete(asset)
+    session.commit()

@@ -76,7 +76,7 @@ class PublicationPolicyRequest(BaseModel):
 def _authorize(session, identity, organization_id, permission):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, permission,
+            identity.subject, organization_id, permission, identity.email,
         )
     except PermissionError as exc:
         raise HTTPException(403, "Organization permission denied") from exc

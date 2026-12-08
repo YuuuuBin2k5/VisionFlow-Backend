@@ -364,16 +364,19 @@ def get_dubbing_job_status(
     except ValueError:
         raise HTTPException(status_code=400, detail="job_id không hợp lệ (cần UUID)")
 
+    try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You cannot view this dubbing workflow") from exc
+
     wf = session.get(WorkflowRun, wf_uuid)
     if not wf:
         raise HTTPException(status_code=404, detail="Không tìm thấy công việc lồng tiếng này.")
     project = session.get(VideoProject, wf.project_id) if wf.project_id else None
     if not project or project.organization_id != organization_id:
         raise HTTPException(status_code=404, detail="Không tìm thấy công việc lồng tiếng này.")
-    try:
-        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email)
-    except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You cannot view this dubbing workflow") from exc
 
     # Đọc WorkflowStep logs (các bước render)
     steps = session.scalars(

@@ -77,7 +77,7 @@ def get_readiness(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_VIEW
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
         )
     except PermissionError as exc:
         raise HTTPException(

@@ -266,7 +266,7 @@ def get_session_details(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_VIEW
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
         )
         manager = _get_manager(session)
         res = manager.get_session_details(
@@ -297,7 +297,7 @@ def get_proposal_details(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_VIEW
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
         )
         manager = _get_manager(session)
         res = manager.get_proposal_details(
@@ -323,7 +323,7 @@ def update_creation_spec(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         manager = _get_manager(session)
         res = manager.update_creation_spec(
@@ -355,7 +355,7 @@ def send_message(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         manager = _get_manager(session)
         res = manager.send_creative_session_message(
@@ -386,7 +386,7 @@ def create_manual_proposal(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         manager = _get_manager(session)
         proposal_id = manager.create_manual_proposal(
@@ -422,7 +422,7 @@ def create_proposal_revision(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         manager = _get_manager(session)
         rev_id = manager.create_proposal_revision(
@@ -459,7 +459,7 @@ def accept_proposal(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         manager = _get_manager(session)
         res = manager.accept_proposal(
@@ -490,7 +490,7 @@ def create_workflow_draft(
 ):
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, body.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         manager = _get_manager(session)
         res = manager.create_workflow_draft_from_session(
