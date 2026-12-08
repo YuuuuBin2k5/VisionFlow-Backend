@@ -588,6 +588,102 @@ class TestPhase4VisualAssetResolver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scored.repetition_penalty, 0.15)
         self.assertTrue(any("diversity penalty" in r for r in reasons))
 
+    async def test_v1_pexels_candidate_persists_reviewed_renderable_flag(self):
+        from production.pipeline_stages import execute_stage
+
+        intent = VisualIntent(
+            id="vi_pexels_review",
+            scene_id="scene_001",
+            shot_order=1,
+            visual_role=VisualRole.HOOK,
+            search_query_en="wood joinery mortise tenon carpentry",
+            subjects=["wood", "joinery"],
+            actions=["carpentry"],
+            duration_weight=1.0,
+        )
+        visual_plan = VisualPlan(plan_id="vp_review", run_id="run_pexels_review", intents=[intent])
+        raw_pexels = AssetCandidate(
+            asset_id="pex_998877",
+            source_id="pex_998877",
+            provider="pexels_stock",
+            start_sec=0.0,
+            end_sec=6.0,
+            duration_sec=6.0,
+            thumbnail_url="https://images.pexels.com/videos/998877/thumb.jpg",
+            media_url="https://videos.pexels.com/video-files/998877/clip.mp4",
+            renderable=False,
+            rights_state=RightsState.APPROVED_STOCK,
+            rights_score=1.0,
+            technical_quality_score=0.9,
+            provenance={"origin": "pexels_api", "title": "wood joinery carpentry"},
+            selection_evidence={"description": "wood joinery mortise tenon carpentry workshop"},
+        )
+        self.assertFalse(raw_pexels.renderable)
+
+        with patch.object(
+            self.resolver.stock_adapter,
+            "search_stock",
+            new=AsyncMock(return_value=[raw_pexels]),
+        ):
+            res = await self.resolver.resolve_visual_plan(visual_plan=visual_plan, run_id="run_pexels_review")
+            self.assertEqual(res.visual_coverage_ratio, 1.0)
+            self.assertEqual(len(res.resolutions), 1)
+            selected = res.resolutions[0].selected_candidate
+            self.assertIsNotNone(selected)
+            self.assertTrue(selected.renderable)
+            self.assertEqual(selected.preview_url, "https://images.pexels.com/videos/998877/thumb.jpg")
+
+            req = AutoVideoRequest(
+                request_id="req_pexels_review",
+                input_mode=InputMode.AUTO,
+                instruction="Wood joinery carpentry",
+                format="short",
+                language="vi",
+            )
+            run = orchestrator.build_run(req, "run_pexels_review")
+            run.visual_plan = visual_plan
+            stage_out = await execute_stage(run, "asset_resolution", orchestrator)
+            self.assertEqual(stage_out["visual_coverage_ratio"], 1.0)
+            self.assertTrue(stage_out["resolutions"][0]["selected_candidate"]["renderable"])
+
+    async def test_v1_pexels_error_preserves_sanitized_code_and_blocks_render(self):
+        from production.pipeline_stages import execute_stage
+
+        intent = VisualIntent(
+            id="vi_pexels_err",
+            scene_id="scene_001",
+            shot_order=1,
+            visual_role=VisualRole.HOOK,
+            search_query_en="wood joinery mortise tenon carpentry",
+            subjects=["wood", "joinery"],
+            actions=["carpentry"],
+            duration_weight=1.0,
+        )
+        visual_plan = VisualPlan(plan_id="vp_err", run_id="run_pexels_err", intents=[intent])
+        req = AutoVideoRequest(
+            request_id="req_pexels_err",
+            input_mode=InputMode.AUTO,
+            instruction="Wood joinery carpentry",
+            format="short",
+            language="vi",
+        )
+        run = orchestrator.build_run(req, "run_pexels_err")
+        run.visual_plan = visual_plan
+
+        with patch.object(
+            self.resolver.stock_adapter,
+            "search_stock",
+            new=AsyncMock(side_effect=RuntimeError("PEXELS_HTTP_401")),
+        ):
+            res = await self.resolver.resolve_visual_plan(visual_plan=visual_plan, run_id="run_pexels_err")
+            self.assertIsNone(res.resolutions[0].selected_candidate)
+            self.assertIn("PEXELS_HTTP_401", res.resolutions[0].retrieval_diagnostics["errors"])
+
+            with self.assertRaises(ValueError) as ctx:
+                await execute_stage(run, "asset_resolution", orchestrator)
+            self.assertIn("VISUAL_MEDIA_UNAVAILABLE", str(ctx.exception))
+            self.assertIn("PEXELS_HTTP_401", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

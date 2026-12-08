@@ -923,9 +923,14 @@ class AssetResolver:
                     )
                 )
 
-        # Overall Metrics
+        # Overall Metrics: persist reviewed preview/renderable state onto candidates
         from production.review_media import review_candidate
-        coverage_ratio = sum(bool(r.selected_candidate and review_candidate(r.selected_candidate).renderable) for r in resolutions) / max(1, len(resolutions))
+        for resolution in resolutions:
+            if resolution.selected_candidate:
+                resolution.selected_candidate = review_candidate(resolution.selected_candidate)
+            if resolution.alternate_candidates:
+                resolution.alternate_candidates = [review_candidate(alt) for alt in resolution.alternate_candidates]
+        coverage_ratio = sum(bool(r.selected_candidate and r.selected_candidate.renderable) for r in resolutions) / max(1, len(resolutions))
         avg_match = round(sum(match_scores) / max(1, len(match_scores)), 3) if match_scores else 0.0
 
         return AssetResolutionResult(
@@ -1214,9 +1219,12 @@ class AssetResolver:
                     candidates.extend(stock_cands)
                     candidates.diagnostics['pexels_request_success'] = True
                     candidates.diagnostics['stock_count'] = len(stock_cands)
-                except RuntimeError:
+                except RuntimeError as exc:
                     candidates.diagnostics['pexels_request_success'] = False
-                    candidates.diagnostics['errors'].append('PEXELS_UNAVAILABLE')
+                    code = str(exc).strip()
+                    candidates.diagnostics['errors'].append(
+                        code if code.startswith('PEXELS_') and len(code) <= 48 and ' ' not in code else 'PEXELS_UNAVAILABLE'
+                    )
 
         # Provider failure or empty retrieval must never use a hardcoded catalog.
 

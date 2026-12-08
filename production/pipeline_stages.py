@@ -315,7 +315,18 @@ async def execute_stage(run, stage, owner, *, remote_handoff=None):
         result = await module.asset_resolver.resolve_visual_plan(visual_plan=run.visual_plan,
                     user_sources=request.sources, channel_profile=profile, run_id=run.id)
         if any(not r.selected_candidate or not r.selected_candidate.renderable for r in result.resolutions):
-            raise ValueError('VISUAL_MEDIA_UNAVAILABLE')
+            reasons = sorted({
+                str(reason)
+                for r in result.resolutions
+                if not r.selected_candidate or not r.selected_candidate.renderable
+                for reason in (
+                    list((r.retrieval_diagnostics or {}).get('errors') or [])
+                    + ([r.selected_candidate.preview_error] if r.selected_candidate and r.selected_candidate.preview_error else [])
+                )
+                if reason
+            })
+            detail = f"VISUAL_MEDIA_UNAVAILABLE ({', '.join(reasons[:5])})" if reasons else "VISUAL_MEDIA_UNAVAILABLE"
+            raise ValueError(detail)
         return result.model_dump(mode='json')
     if stage == 'editor_planning':
         plan = await run_blocking(module.editor_planner.build_draft_editor_plan, script_plan=run.script_plan,
