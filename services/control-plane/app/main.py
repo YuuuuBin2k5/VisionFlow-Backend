@@ -5,9 +5,18 @@ import uuid
 import sys
 from pathlib import Path
 
-# Monorepo entrypoint: establish shared production/worker imports before any
-# router imports them. The former fallback ran after automation imports failed.
-backend_root = Path(__file__).resolve().parents[3]
+# Monorepo and container entrypoint: locate the directory containing shared
+# production/ and worker/ packages without assuming a fixed parent depth
+# (Docker copies services/control-plane/app -> /app/app, which only has 3 parents).
+def _resolve_backend_root(file_path: Path) -> Path:
+    """Return the workspace or container root containing production/ and worker/."""
+    for candidate in file_path.parents:
+        if (candidate / "production").is_dir() and (candidate / "worker").is_dir():
+            return candidate
+    return file_path.parents[3] if len(file_path.parents) > 3 else file_path.parents[-1]
+
+
+backend_root = _resolve_backend_root(Path(__file__).resolve())
 if str(backend_root) not in sys.path:
     sys.path.insert(0, str(backend_root))
 
