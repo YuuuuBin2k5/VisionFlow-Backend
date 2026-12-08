@@ -517,7 +517,7 @@ class CreativeSessionsApiTests(unittest.TestCase):
             with self.Session() as db:
                 yield PostgresSpendRepository(db)
         client = MagicMock()
-        with patch('production.gemini_budget.budget_repository', budget_repositories), patch.object(genai, 'Client', return_value=client):
+        with patch.dict(os.environ, {'VISIONFLOW_ENABLE_LIVE_GEMINI': '1'}), patch('production.gemini_budget.budget_repository', budget_repositories), patch.object(genai, 'Client', return_value=client):
             response = self.client.post(f'/api/v1/creative-sessions/{session_id}/messages', json={
                 'organization_id': str(self.org_id), 'message': 'Offline planning',
                 'expected_session_revision': 0, 'idempotency_key': 'test-budget-denied-command'})

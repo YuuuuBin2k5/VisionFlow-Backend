@@ -48,13 +48,14 @@ class ReviewQueueApiTests(unittest.TestCase):
             from app.core.oidc import VerifiedIdentity
             from app.routers.workflows import list_review_queue
 
-        workflow = SimpleNamespace(
-            id=self.workflow_run_id,
+        row = SimpleNamespace(
+            workflow_run_id=self.workflow_run_id,
+            project_id=self.project_id,
+            title="Vertical launch",
             state="APPROVAL_PENDING",
             created_at=datetime(2026, 7, 16, tzinfo=UTC),
         )
-        project = SimpleNamespace(id=self.project_id, title="Vertical launch")
-        session = _Session([(workflow, project)])
+        session = _Session([row])
         identity = VerifiedIdentity("oidc|reviewer", None, None)
 
         with patch("app.routers.workflows.AuthorizeOrganization") as authorize:
@@ -71,15 +72,16 @@ class ReviewQueueApiTests(unittest.TestCase):
             from app.core.oidc import VerifiedIdentity
             from app.routers.workflows import list_workflows
 
-        workflow = SimpleNamespace(
-            id=self.workflow_run_id,
+        row = SimpleNamespace(
+            workflow_run_id=self.workflow_run_id,
+            project_id=self.project_id,
+            title="Recoverable short render",
             state="FAILED",
             failure_code="RENDER_FAILED",
             created_at=datetime(2026, 7, 16, tzinfo=UTC),
             updated_at=datetime(2026, 7, 16, 1, tzinfo=UTC),
         )
-        project = SimpleNamespace(id=self.project_id, title="Recoverable short render")
-        session = _Session([(workflow, project)])
+        session = _Session([row])
         identity = VerifiedIdentity("oidc|operator", None, None)
 
         with patch("app.routers.workflows.AuthorizeOrganization") as authorize:
@@ -166,7 +168,7 @@ class ReviewQueueApiTests(unittest.TestCase):
         session = MagicMock()
         session.scalar.side_effect = [workflow, connection, failure, active_attempt]
 
-        with patch("app.routers.workflows.AuthorizeOrganization"):
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch("app.routers.workflows.verify_approved_export_for_publish"):
             with self.assertRaises(HTTPException) as raised:
                 create_publication_attempt(
                     self.workflow_run_id,
@@ -209,7 +211,7 @@ class ReviewQueueApiTests(unittest.TestCase):
         ]
         background_tasks = BackgroundTasks()
 
-        with patch("app.routers.workflows.AuthorizeOrganization"):
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch("app.routers.workflows.verify_approved_export_for_publish"):
             response = create_publication_attempt(
                 self.workflow_run_id,
                 CreatePublicationAttemptRequest(
@@ -248,7 +250,7 @@ class ReviewQueueApiTests(unittest.TestCase):
         session.add.side_effect = assign_id
         background_tasks = BackgroundTasks()
 
-        with patch("app.routers.workflows.AuthorizeOrganization"):
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch("app.routers.workflows.verify_approved_export_for_publish"):
             response = create_publication_attempt(
                 self.workflow_run_id,
                 CreatePublicationAttemptRequest(
@@ -279,7 +281,7 @@ class ReviewQueueApiTests(unittest.TestCase):
             SimpleNamespace(output_payload={"provider": "youtube", "failure_code": "UPLOAD_FAILED"}),
             SimpleNamespace(id=uuid.uuid4(), state="uploading"),
         ]
-        with patch("app.routers.workflows.AuthorizeOrganization"):
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch("app.routers.workflows.verify_approved_export_for_publish"):
             with self.assertRaises(HTTPException) as raised:
                 create_publication_attempt(
                     self.workflow_run_id,
@@ -340,7 +342,7 @@ class ReviewQueueApiTests(unittest.TestCase):
         session.scalars.return_value = []
         session.commit.side_effect = IntegrityError("insert", {}, Exception("unique index"))
 
-        with patch("app.routers.workflows.AuthorizeOrganization"):
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch("app.routers.workflows.verify_approved_export_for_publish"):
             with self.assertRaises(HTTPException) as raised:
                 create_publication_attempt(
                     self.workflow_run_id,
@@ -355,6 +357,41 @@ class ReviewQueueApiTests(unittest.TestCase):
         self.assertEqual(409, raised.exception.status_code)
         self.assertEqual("PUBLICATION_ATTEMPT_ALREADY_ACTIVE", raised.exception.detail)
         session.rollback.assert_called_once()
+
+    def test_rejects_retry_when_approval_revoked_or_artifact_stale(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            from app.application.advance_workflow import WorkflowStateConflict
+            from app.core.oidc import VerifiedIdentity
+            from app.domain.workflow import WorkflowState
+            from app.routers.workflows import CreatePublicationAttemptRequest, create_publication_attempt
+            from fastapi import HTTPException
+
+        connection = SimpleNamespace(id=uuid.uuid4())
+        session = MagicMock()
+        session.scalar.side_effect = [
+            SimpleNamespace(state=WorkflowState.FAILED.value, input_payload={}),
+            connection,
+            SimpleNamespace(output_payload={"provider": "youtube", "failure_code": "UPLOAD_FAILED"}),
+        ]
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch(
+            "app.routers.workflows.verify_approved_export_for_publish",
+            side_effect=WorkflowStateConflict("STALE_APPROVAL: Rendered MP4 changed after approval; re-approve before publishing"),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                create_publication_attempt(
+                    self.workflow_run_id,
+                    CreatePublicationAttemptRequest(
+                        organization_id=self.organization_id,
+                        publisher_connection_id=connection.id,
+                        expected_revision=2,
+                        expected_artifact_sha256="b" * 64,
+                    ),
+                    VerifiedIdentity("local|operator", None, None),
+                    session,
+                )
+        self.assertEqual(409, raised.exception.status_code)
+        self.assertIn("STALE_APPROVAL", raised.exception.detail)
+        session.add.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -29,43 +29,64 @@ from app.application.create_short_form import CreateShortFormCommand
 
 
 class SessionsPersistenceTests(unittest.TestCase):
-    db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
-
     @classmethod
     def setUpClass(cls) -> None:
-        os.environ["VISIONFLOW_ALLOW_INSECURE_DB"] = "true"
-        os.environ["DATABASE_URL"] = cls.db_url
-        os.environ["MIGRATION_DATABASE_URL"] = cls.db_url
+        from sqlalchemy.engine import make_url
 
-        cls.engine = create_engine(cls.db_url)
-        cls.Session = sessionmaker(bind=cls.engine)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.engine.dispose()
+        raw_url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+        if not raw_url:
+            raise unittest.SkipTest("Set VISIONFLOW_TEST_POSTGRES_URL to an isolated localhost PostgreSQL database")
+        parsed = make_url(raw_url)
+        if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+            raise AssertionError("VISIONFLOW_TEST_POSTGRES_URL must target localhost")
+        cls.raw_url = raw_url
 
     def setUp(self) -> None:
+        from unittest.mock import patch
+        from alembic import command as alembic_command
+        from alembic.config import Config
+
+        self.schema = f"vf_sessions_{uuid.uuid4().hex}"
+        sep = "&" if "?" in self.raw_url else "?"
+        self.db_url = f"{self.raw_url}{sep}options=-csearch_path={self.schema}"
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "VISIONFLOW_ALLOW_INSECURE_DB": "true",
+                "DATABASE_URL": self.db_url,
+                "MIGRATION_DATABASE_URL": self.db_url,
+            },
+        )
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+        admin = create_engine(self.raw_url)
+        with admin.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+        admin.dispose()
+
+        cfg = Config(str(SERVICE_ROOT / "alembic.ini"))
+        cfg.set_main_option("script_location", str(SERVICE_ROOT / "alembic"))
+        cfg.set_main_option("sqlalchemy.url", self.db_url)
+        alembic_command.upgrade(cfg, "head")
+
+        self.engine = create_engine(self.db_url)
+        self.Session = sessionmaker(bind=self.engine)
         self.session = self.Session()
-        self._clear_tables()
+
+        def _cleanup_schema() -> None:
+            self.session.rollback()
+            self.session.close()
+            self.engine.dispose()
+            drop_engine = create_engine(self.raw_url)
+            with drop_engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'))
+            drop_engine.dispose()
+
+        self.addCleanup(_cleanup_schema)
 
     def tearDown(self) -> None:
-        self.session.rollback()
-        self.session.close()
-
-    def _clear_tables(self) -> None:
-        # Clear test-specific tables to prevent cross-test contamination
-        self.session.execute(text("TRUNCATE TABLE creative_command_receipts CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_turns CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_proposals CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_messages CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_sessions CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_scenes CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_document_versions CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_documents CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE workflow_runs CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE video_projects CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE organizations CASCADE;"))
-        self.session.commit()
+        pass
 
     def _create_test_organization(self) -> uuid.UUID:
         org_id = uuid.uuid4()

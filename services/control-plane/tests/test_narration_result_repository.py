@@ -42,37 +42,57 @@ from app.infrastructure.repositories import SqlAlchemyNarrationResultRepository
 class SqlAlchemyNarrationResultRepositoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        # Use the disposable PostgreSQL container running on port 5433
-        cls.db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
-        os.environ["VISIONFLOW_ALLOW_INSECURE_DB"] = "true"
-        os.environ["DATABASE_URL"] = cls.db_url
-        os.environ["MIGRATION_DATABASE_URL"] = cls.db_url
+        from sqlalchemy.engine import make_url
 
-        cls.engine = create_engine(cls.db_url)
-        cls.Session = sessionmaker(bind=cls.engine)
-
-        # Run Alembic migrations programmatically to set up the DB schema
-        alembic_cfg = Config(str(SERVICE_ROOT / "alembic.ini"))
-        alembic_cfg.set_main_option("sqlalchemy.url", cls.db_url)
-
-        # Clean slate: recreate public schema
-        with cls.engine.connect() as conn:
-            conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE;"))
-            conn.execute(text("CREATE SCHEMA public;"))
-            conn.commit()
-
-        alembic_command.upgrade(alembic_cfg, "head")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.engine.dispose()
+        raw_url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+        if not raw_url:
+            raise unittest.SkipTest("Set VISIONFLOW_TEST_POSTGRES_URL to an isolated localhost PostgreSQL database")
+        parsed = make_url(raw_url)
+        if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+            raise AssertionError("VISIONFLOW_TEST_POSTGRES_URL must target localhost")
+        cls.raw_url = raw_url
 
     def setUp(self) -> None:
+        from unittest.mock import patch
+
+        self.schema = f"vf_narration_{uuid.uuid4().hex}"
+        sep = "&" if "?" in self.raw_url else "?"
+        self.db_url = f"{self.raw_url}{sep}options=-csearch_path={self.schema}"
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "VISIONFLOW_ALLOW_INSECURE_DB": "true",
+                "DATABASE_URL": self.db_url,
+                "MIGRATION_DATABASE_URL": self.db_url,
+            },
+        )
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+        admin = create_engine(self.raw_url)
+        with admin.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+        admin.dispose()
+
+        alembic_cfg = Config(str(SERVICE_ROOT / "alembic.ini"))
+        alembic_cfg.set_main_option("script_location", str(SERVICE_ROOT / "alembic"))
+        alembic_cfg.set_main_option("sqlalchemy.url", self.db_url)
+        alembic_command.upgrade(alembic_cfg, "head")
+
+        self.engine = create_engine(self.db_url)
+        self.Session = sessionmaker(bind=self.engine)
         self.session = self.Session()
         self.repository = SqlAlchemyNarrationResultRepository(self.session)
 
-        # Truncate tables between tests to keep them isolated
-        self._clear_tables()
+        def _cleanup_schema() -> None:
+            self.session.close()
+            self.engine.dispose()
+            drop_engine = create_engine(self.raw_url)
+            with drop_engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'))
+            drop_engine.dispose()
+
+        self.addCleanup(_cleanup_schema)
 
         self.org_id = uuid.uuid4()
         self.organization = Organization(
@@ -116,19 +136,7 @@ class SqlAlchemyNarrationResultRepositoryTests(unittest.TestCase):
         self.valid_script = "This is a valid script that contains more than forty characters."
 
     def tearDown(self) -> None:
-        self.session.close()
-
-    def _clear_tables(self) -> None:
-        # Truncate all tables containing test data to clean up the DB
-        with self.engine.connect() as conn:
-            conn.execute(
-                text(
-                    "TRUNCATE TABLE workflow_audit_events, command_receipts, outbox_events, "
-                    "workflow_steps, creative_scenes, creative_document_versions, "
-                    "creative_documents, workflow_runs, video_projects, organizations CASCADE;"
-                )
-            )
-            conn.commit()
+        pass
 
     def test_record_valid_narration_result(self) -> None:
         command = RecordNarrationGeneratedCommand(

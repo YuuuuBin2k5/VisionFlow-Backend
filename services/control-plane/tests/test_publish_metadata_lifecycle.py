@@ -140,7 +140,7 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         self.assertEqual(resolved_fb.description.value, "Fallback Description")
         self.assertEqual(resolved_fb.description.source, "generated_fallback")
 
-    def _setup_mock_manifest_session(self, project_title: str, project_brief: str):
+    def _setup_mock_manifest_session(self, project_title: str, project_brief: str, workflow_id: uuid.UUID | None = None):
         org_id = uuid.uuid4()
         conn_id = uuid.uuid4()
 
@@ -148,9 +148,13 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         approval.export_asset_id = uuid.uuid4()
 
         artifact = MagicMock()
+        artifact.id = approval.export_asset_id
+        artifact.workflow_run_id = workflow_id
+        artifact.organization_id = org_id
         artifact.object_key = "artifacts/video.mp4"
         artifact.byte_size = 10485760
         artifact.checksum_sha256 = "a" * 64
+        artifact.metadata_json = {"review_revision": 1}
 
         connection = MagicMock()
         connection.id = conn_id
@@ -164,11 +168,15 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         # Side effect for scalar queries:
         # 1. PublishApproval
         # 2. MediaAsset (artifact)
-        # 3. PublisherConnection
-        # 4. WorkflowStep (intel)
-        # 5. WorkflowStep (publish)
+        # 3. WorkflowStep (approval)
+        # 4. MediaAsset (latest_export check in verify_approved_export_for_publish)
+        # 5. PublisherConnection
+        # 6. WorkflowStep (intel)
+        # 7. WorkflowStep (publish)
         session.scalar.side_effect = [
             approval,
+            artifact,
+            None,
             artifact,
             connection,
             None,
@@ -189,6 +197,7 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         session, org_id, conn_id = self._setup_mock_manifest_session(
             project_title="Vì Sao Một Hành Lang Trống Lại Đáng Sợ?",
             project_brief="Khám phá liminal space",
+            workflow_id=workflow.id,
         )
 
         with patch("app.routers.integrations.PrivateObjectPreviewIssuer") as mock_preview_issuer, \
@@ -246,6 +255,7 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         session, org_id, conn_id = self._setup_mock_manifest_session(
             project_title="Một Cú Va Chạm Có Thể Là Vật Chất Tối?",
             project_brief="Science mystery LUX-ZEPLIN",
+            workflow_id=workflow.id,
         )
 
         with patch("app.routers.integrations.PrivateObjectPreviewIssuer") as mock_preview_issuer, \
@@ -290,6 +300,7 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         session, org_id, conn_id = self._setup_mock_manifest_session(
             project_title="Bí Ẩn Tam Giác Bermuda",
             project_brief="Hồ sơ tàu ma mất tích bí ẩn",
+            workflow_id=workflow.id,
         )
 
         with patch("app.routers.integrations.PrivateObjectPreviewIssuer") as mock_preview_issuer, \
@@ -589,6 +600,7 @@ class PublishMetadataLifecycleTests(unittest.TestCase):
         session, org_id, conn_id = self._setup_mock_manifest_session(
             project_title="Vật chất tối",
             project_brief="Brief",
+            workflow_id=workflow.id,
         )
 
         with patch("app.routers.integrations.PrivateObjectPreviewIssuer") as mock_preview_issuer, \

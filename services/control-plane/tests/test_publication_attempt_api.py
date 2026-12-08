@@ -50,17 +50,31 @@ class PublicationAttemptApiTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         from alembic import command
         from alembic.config import Config
+        from sqlalchemy.engine import make_url
 
-        cls.db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
+        raw_url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+        if not raw_url:
+            raise unittest.SkipTest("Set VISIONFLOW_TEST_POSTGRES_URL to an isolated localhost PostgreSQL database")
+        parsed = make_url(raw_url)
+        if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+            raise AssertionError("VISIONFLOW_TEST_POSTGRES_URL must target localhost")
+
+        cls.raw_url = raw_url
+        cls.schema = f"vf_pub_attempt_{uuid.uuid4().hex}"
+        sep = "&" if "?" in raw_url else "?"
+        cls.db_url = f"{raw_url}{sep}options=-csearch_path={cls.schema}"
         cls.pem = _rsa_key_pem()
         cls.env = _env(cls.pem, cls.db_url)
+
+        admin = create_engine(raw_url)
+        with admin.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{cls.schema}"'))
+        admin.dispose()
+
         cls.engine = create_engine(cls.db_url)
         cls.SessionFactory = sessionmaker(bind=cls.engine)
-        with cls.engine.connect() as connection:
-            connection.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            connection.execute(text("CREATE SCHEMA public"))
-            connection.commit()
         config = Config(str(SERVICE_ROOT / "alembic.ini"))
+        config.set_main_option("script_location", str(SERVICE_ROOT / "alembic"))
         config.set_main_option("sqlalchemy.url", cls.db_url)
         with patch.dict(os.environ, cls.env, clear=True):
             command.upgrade(config, "head")
@@ -68,10 +82,13 @@ class PublicationAttemptApiTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.engine.dispose()
+        admin = create_engine(cls.raw_url)
+        with admin.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA IF EXISTS "{cls.schema}" CASCADE'))
+        admin.dispose()
 
     def setUp(self) -> None:
         self.session = self.SessionFactory()
-        self._truncate()
         self.organization = Organization(slug=f"retry-{uuid.uuid4().hex[:8]}", name="Retry test")
         self.session.add(self.organization)
         self.session.flush()
@@ -88,11 +105,6 @@ class PublicationAttemptApiTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.session.close()
-
-    def _truncate(self) -> None:
-        with self.engine.connect() as connection:
-            connection.execute(text("TRUNCATE TABLE publication_attempts, publisher_connections, workflow_steps, workflow_runs, video_projects, organizations CASCADE"))
-            connection.commit()
 
     def _token(self) -> str:
         with patch.dict(os.environ, self.env, clear=True):

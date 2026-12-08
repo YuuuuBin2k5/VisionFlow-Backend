@@ -701,3 +701,226 @@ def test_studio_http_approval_and_manual_publish_enforce_binding_and_tenant_scop
     assert "STALE_PUBLISH" in stale_publish.text
     with Session(engine) as db:
         assert db.scalar(select(func.count()).select_from(PublicationAttempt)) == 0
+
+
+def test_http_multi_publish_retry_and_manifest_enforce_approval_binding_pg(isolated_pg) -> None:
+    """Verify multi-publish, failed-publish retry, and YouTube manifest enforce UX-06 binding in PG."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.core.oidc import VerifiedIdentity
+    from app.infrastructure.database import get_session
+    from app.infrastructure.overlay_uploads import OverlayUploadVerificationError
+    from app.routers.auth import require_identity
+    from app.routers.integrations import _issue_youtube_manifest, router as integrations_router
+    from app.routers.workflows import router as workflows_router
+
+    engine, _ = isolated_pg
+    org_a, org_b = uuid.uuid4(), uuid.uuid4()
+    wf_a, wf_unapproved, wf_retry = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    conn_a, conn_b = uuid.uuid4(), uuid.uuid4()
+    sha_v1 = hashlib.sha256(b"multi-publish-v1").hexdigest()
+    sha_v2 = hashlib.sha256(b"multi-publish-v2").hexdigest()
+
+    with Session(engine) as session:
+        session.add_all([
+            Organization(id=org_a, slug=f"mp-a-{org_a.hex[:8]}", name="Multi Org A"),
+            Organization(id=org_b, slug=f"mp-b-{org_b.hex[:8]}", name="Multi Org B"),
+        ])
+        session.flush()
+        user_a = User(identity_subject="oidc|mp-admin-a", email="mpa@example.com", display_name="MP Admin A")
+        user_b = User(identity_subject="oidc|mp-admin-b", email="mpb@example.com", display_name="MP Admin B")
+        session.add_all([user_a, user_b])
+        session.flush()
+        session.add_all([
+            OrganizationMembership(organization_id=org_a, user_id=user_a.id, role="administrator"),
+            OrganizationMembership(organization_id=org_b, user_id=user_b.id, role="administrator"),
+        ])
+        proj_a = VideoProject(organization_id=org_a, title="Multi Pub Video", brief="Approval gate")
+        session.add(proj_a)
+        session.flush()
+        session.add_all([
+            WorkflowRun(id=wf_unapproved, project_id=proj_a.id, state=WorkflowState.APPROVAL_PENDING.value, idempotency_key=f"mp-u-{wf_unapproved.hex}"),
+            WorkflowRun(id=wf_a, project_id=proj_a.id, state=WorkflowState.APPROVAL_PENDING.value, idempotency_key=f"mp-a-{wf_a.hex}", prompt_manifest={}),
+            WorkflowRun(id=wf_retry, project_id=proj_a.id, state=WorkflowState.APPROVAL_PENDING.value, idempotency_key=f"mp-r-{wf_retry.hex}", prompt_manifest={}),
+        ])
+        session.flush()
+        asset_retry = MediaAsset(
+            organization_id=org_a,
+            workflow_run_id=wf_retry,
+            object_key=f"visionflow/{wf_retry}/exports/v1.mp4",
+            media_kind="final_export",
+            content_type="video/mp4",
+            byte_size=4096,
+            checksum_sha256=sha_v1,
+            metadata_json={"review_revision": 1},
+        )
+        asset_a = MediaAsset(
+            organization_id=org_a,
+            workflow_run_id=wf_a,
+            object_key=f"visionflow/{wf_a}/exports/v1.mp4",
+            media_kind="final_export",
+            content_type="video/mp4",
+            byte_size=4096,
+            checksum_sha256=sha_v1,
+            metadata_json={"review_revision": 2},
+        )
+        session.add_all([asset_a, asset_retry])
+        session.add_all([
+            PublisherConnection(
+                id=conn_a, organization_id=org_a, provider="youtube", provider_account_id="UC_MP_A",
+                display_name="MP Channel A", encrypted_refresh_token="enc-a", scopes={"scope": "youtube.upload"},
+                status="active", connected_by_subject="oidc|mp-admin-a",
+            ),
+            PublisherConnection(
+                id=conn_b, organization_id=org_b, provider="youtube", provider_account_id="UC_MP_B",
+                display_name="MP Channel B", encrypted_refresh_token="enc-b", scopes={"scope": "youtube.upload"},
+                status="active", connected_by_subject="oidc|mp-admin-b",
+            ),
+        ])
+        session.commit()
+
+    active_identity = {"value": VerifiedIdentity("oidc|mp-admin-a", "mpa@example.com", "MP Admin A")}
+    app = FastAPI()
+    app.include_router(workflows_router)
+    app.include_router(integrations_router)
+
+    def _override_session():
+        with Session(engine) as s:
+            yield s
+
+    app.dependency_overrides[get_session] = _override_session
+    app.dependency_overrides[require_identity] = lambda: active_identity["value"]
+    client = TestClient(app)
+
+    # 1. /integrations/multi-publish MUST reject unapproved workflow with 409
+    unapproved = client.post(
+        "/integrations/multi-publish",
+        json={
+            "organization_id": str(org_a),
+            "workflow_run_id": str(wf_unapproved),
+            "targets": [{"publisher_connection_id": str(conn_a), "platform": "youtube", "title": "Bypass"}],
+        },
+    )
+    assert unapproved.status_code == 409, unapproved.text
+
+    # 2. Approve wf_a at revision 2 / sha_v1, then verify cross-tenant fails (404) & stale checksum fails (409)
+    ok_app = client.post(
+        f"/workflows/{wf_a}/approval/approve",
+        json={"organization_id": str(org_a), "expected_revision": 2, "expected_artifact_sha256": sha_v1, "note": "Verified"},
+    )
+    assert ok_app.status_code == 200, ok_app.text
+
+    active_identity["value"] = VerifiedIdentity("oidc|mp-admin-b", "mpb@example.com", "MP Admin B")
+    cross = client.post(
+        "/integrations/multi-publish",
+        json={
+            "organization_id": str(org_b),
+            "workflow_run_id": str(wf_a),
+            "targets": [{"publisher_connection_id": str(conn_b), "platform": "youtube", "title": "Hijack"}],
+        },
+    )
+    assert cross.status_code == 404, cross.text
+
+    active_identity["value"] = VerifiedIdentity("oidc|mp-admin-a", "mpa@example.com", "MP Admin A")
+    stale_mp = client.post(
+        "/integrations/multi-publish",
+        json={
+            "organization_id": str(org_a),
+            "workflow_run_id": str(wf_a),
+            "expected_revision": 2,
+            "expected_artifact_sha256": sha_v2,
+            "targets": [{"publisher_connection_id": str(conn_a), "platform": "youtube", "title": "Stale"}],
+        },
+    )
+    assert stale_mp.status_code == 409, stale_mp.text
+    assert "STALE_PUBLISH" in stale_mp.text
+    with Session(engine) as db:
+        assert db.scalar(select(func.count()).select_from(PublicationAttempt)) == 0
+
+    # 3. Valid /integrations/multi-publish uses canonical BeginManualPublish -> PUBLISHING + 1 PublicationAttempt + no fake URL
+    ok_mp = client.post(
+        "/integrations/multi-publish",
+        json={
+            "organization_id": str(org_a),
+            "workflow_run_id": str(wf_a),
+            "expected_revision": 2,
+            "expected_artifact_sha256": sha_v1,
+            "targets": [{"publisher_connection_id": str(conn_a), "platform": "youtube", "title": "Bound Title"}],
+        },
+    )
+    assert ok_mp.status_code == 200, ok_mp.text
+    body = ok_mp.json()
+    assert len(body["results"]) == 1
+    assert body["results"][0]["status"] == "publishing"
+    assert body["results"][0]["external_url"] is None
+    with Session(engine) as db:
+        wf_row = db.get(WorkflowRun, wf_a)
+        assert wf_row is not None and wf_row.state == WorkflowState.PUBLISHING.value
+        assert db.scalar(select(func.count()).select_from(PublicationAttempt).where(PublicationAttempt.workflow_run_id == wf_a)) == 1
+        assert db.scalar(select(func.count()).select_from(OutboxEvent).where(OutboxEvent.aggregate_type == "publication_attempt")) == 1
+
+    # 4. Simulate newer MediaAsset superseding wf_a export -> _issue_youtube_manifest MUST reject
+    with Session(engine) as db:
+        db.add(
+            MediaAsset(
+                organization_id=org_a,
+                workflow_run_id=wf_a,
+                object_key=f"visionflow/{wf_a}/exports/v2.mp4",
+                media_kind="final_export",
+                content_type="video/mp4",
+                byte_size=4096,
+                checksum_sha256=sha_v2,
+                metadata_json={"review_revision": 3},
+            )
+        )
+        db.commit()
+        wf_obj = db.get(WorkflowRun, wf_a)
+        with pytest.raises(OverlayUploadVerificationError):
+            _issue_youtube_manifest(db, wf_obj, org_a, conn_a)
+
+    # 5. Retry endpoint (/publication-attempts) blocks stale/revoked retry when export changes after YouTube failure
+    ok_retry_app = client.post(
+        f"/workflows/{wf_retry}/approval/approve",
+        json={"organization_id": str(org_a), "expected_revision": 1, "expected_artifact_sha256": sha_v1, "note": "Approved v1"},
+    )
+    assert ok_retry_app.status_code == 200, ok_retry_app.text
+    with Session(engine) as db:
+        wf_r = db.get(WorkflowRun, wf_retry)
+        assert wf_r is not None
+        wf_r.state = WorkflowState.FAILED.value
+        db.add(
+            WorkflowStep(
+                workflow_run_id=wf_retry,
+                step_key="failure",
+                state="failed",
+                output_payload={"provider": "youtube", "failure_code": "UPLOAD_FAILED"},
+            )
+        )
+        db.add(
+            MediaAsset(
+                organization_id=org_a,
+                workflow_run_id=wf_retry,
+                object_key=f"visionflow/{wf_retry}/exports/v2.mp4",
+                media_kind="final_export",
+                content_type="video/mp4",
+                byte_size=5000,
+                checksum_sha256=sha_v2,
+                metadata_json={"review_revision": 2},
+            )
+        )
+        db.commit()
+
+    stale_retry = client.post(
+        f"/workflows/{wf_retry}/publication-attempts",
+        json={
+            "organization_id": str(org_a),
+            "publisher_connection_id": str(conn_a),
+            "expected_revision": 1,
+            "expected_artifact_sha256": sha_v1,
+        },
+    )
+    assert stale_retry.status_code == 409, stale_retry.text
+    assert "STALE" in stale_retry.text
+    with Session(engine) as db:
+        assert db.scalar(select(func.count()).select_from(PublicationAttempt).where(PublicationAttempt.workflow_run_id == wf_retry)) == 0

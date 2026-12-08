@@ -127,10 +127,32 @@ class ManualApprovalApiTests(unittest.TestCase):
         self.assertIsNone(_ApprovalDouble.approved_command)
 
     def test_manual_publish_requires_execute_permission_and_uses_canonical_boundary(self) -> None:
-        with patch("app.routers.workflows.AuthorizeOrganization") as authorize, patch(
-            "app.routers.workflows.BeginManualPublish", _ManualPublishDouble
+        from types import SimpleNamespace
+        from app.domain.workflow import WorkflowState
+        from app.routers import workflows
+
+        approved_wf = SimpleNamespace(
+            id=self.workflow_run_id,
+            state=WorkflowState.APPROVED,
+            prompt_manifest={},
+            input_payload={},
+        )
+        fresh_session = MagicMock()
+        fresh_session.scalar.return_value = SimpleNamespace(state=WorkflowState.PUBLISHING.value)
+
+        client = self._client()
+        db_mock = client.app.dependency_overrides[workflows.get_session]()
+        connection = db_mock.scalar.return_value
+        db_mock.scalar.side_effect = [connection, approved_wf]
+
+        with (
+            patch("app.routers.workflows.AuthorizeOrganization") as authorize,
+            patch("app.routers.workflows.BeginManualPublish", _ManualPublishDouble),
+            patch("app.routers.workflows._process_publication_attempt_in_background"),
+            patch("app.infrastructure.database.get_engine"),
+            patch("sqlalchemy.orm.Session", return_value=fresh_session),
         ):
-            response = self._client().post(
+            response = client.post(
                 f"/api/v1/workflows/{self.workflow_run_id}/publication/manual-dispatch",
                 headers={"Authorization": "Bearer publisher-token", "X-Request-ID": "f" * 32},
                 json={"organization_id": str(self.organization_id), "publisher_connection_id": str(self.publisher_connection_id), "note": "Operator accepted handoff."},

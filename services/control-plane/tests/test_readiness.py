@@ -26,27 +26,31 @@ from app.domain.authorization import ROLE_PERMISSIONS, OrganizationRole
 
 
 class ReadinessApiTests(unittest.TestCase):
-    db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
-
     @classmethod
     def setUpClass(cls) -> None:
-        os.environ["VISIONFLOW_ALLOW_INSECURE_DB"] = "true"
-        os.environ["DATABASE_URL"] = cls.db_url
-        os.environ["MIGRATION_DATABASE_URL"] = cls.db_url
+        from sqlalchemy.engine import make_url
 
-        cls.engine = create_engine(cls.db_url)
-        cls.Session = sessionmaker(bind=cls.engine)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.engine.dispose()
+        raw_url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+        if not raw_url:
+            raise unittest.SkipTest("Set VISIONFLOW_TEST_POSTGRES_URL to an isolated localhost PostgreSQL database")
+        parsed = make_url(raw_url)
+        if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+            raise AssertionError("VISIONFLOW_TEST_POSTGRES_URL must target localhost")
+        cls.raw_url = raw_url
 
     def setUp(self) -> None:
-        self.session = self.Session()
-        self._clear_tables()
+        from alembic import command as alembic_command
+        from alembic.config import Config
+        from app.infrastructure import database as db_mod
+
+        self.schema = f"vf_readiness_{uuid.uuid4().hex}"
+        sep = "&" if "?" in self.raw_url else "?"
+        self.db_url = f"{self.raw_url}{sep}options=-csearch_path={self.schema}"
 
         self.environment = {
+            "VISIONFLOW_ALLOW_INSECURE_DB": "true",
             "DATABASE_URL": self.db_url,
+            "MIGRATION_DATABASE_URL": self.db_url,
             "VISIONFLOW_OBJECT_STORE_ENDPOINT": "https://s3.example.com",
             "VISIONFLOW_OBJECT_STORE_BUCKET": "my-bucket",
             "VISIONFLOW_OBJECT_STORE_ACCESS_KEY_ID": "somekey",
@@ -56,6 +60,36 @@ class ReadinessApiTests(unittest.TestCase):
         }
         self.env_patcher = patch.dict(os.environ, self.environment)
         self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+        admin = create_engine(self.raw_url)
+        with admin.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+        admin.dispose()
+
+        cfg = Config(str(SERVICE_ROOT / "alembic.ini"))
+        cfg.set_main_option("script_location", str(SERVICE_ROOT / "alembic"))
+        cfg.set_main_option("sqlalchemy.url", self.db_url)
+        alembic_command.upgrade(cfg, "head")
+
+        if hasattr(db_mod.get_engine, "cache_clear"):
+            db_mod.get_engine.cache_clear()
+
+        self.engine = create_engine(self.db_url)
+        self.Session = sessionmaker(bind=self.engine)
+        self.session = self.Session()
+
+        def _cleanup_schema() -> None:
+            self.session.close()
+            self.engine.dispose()
+            if hasattr(db_mod.get_engine, "cache_clear"):
+                db_mod.get_engine.cache_clear()
+            drop_engine = create_engine(self.raw_url)
+            with drop_engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'))
+            drop_engine.dispose()
+
+        self.addCleanup(_cleanup_schema)
 
         # Seed default organization and user first (to satisfy memberships FK)
         self.org_id = uuid.uuid4()
@@ -78,18 +112,7 @@ class ReadinessApiTests(unittest.TestCase):
         self.session.commit()
 
     def tearDown(self) -> None:
-        self.session.close()
-        self.env_patcher.stop()
-
-    def _clear_tables(self) -> None:
-        with self.engine.connect() as conn:
-            conn.execute(
-                text(
-                    "TRUNCATE TABLE provider_credentials, publisher_connections, prompt_templates, "
-                    "organization_memberships, users, organizations CASCADE;"
-                )
-            )
-            conn.commit()
+        pass
 
     def _client(self, identity_subject: str = "oidc|authorized-producer") -> TestClient:
         from app.main import app
