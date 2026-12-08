@@ -919,3 +919,91 @@ def test_portable_boundary_all_canonical_dependencies_and_guard(http_runtime):
     hostile["artifacts"][0]["storage_ref"] = "file:///tmp/source.mp4"
     with pytest.raises(ValueError):
         PortableRenderManifest.model_validate(hostile)
+
+
+def test_completion_survives_short_postgres_idle_timeouts(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from app.infrastructure.models import RenderWorker
+    from production.quality_orchestrator import quality_orchestrator
+    from production.remote_render import render_completion_slot
+
+    url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("Set VISIONFLOW_TEST_POSTGRES_URL to run real PostgreSQL tests")
+    parsed = make_url(url)
+    if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+        pytest.fail("Remote render tests require an explicitly configured localhost PostgreSQL database")
+
+    schema = "vf_render_idle_" + uuid.uuid4().hex
+    raw_engine = create_engine(
+        url,
+        pool_pre_ping=True,
+        connect_args={
+            "connect_timeout": 5,
+            "options": "-c idle_in_transaction_session_timeout=1000 -c idle_session_timeout=1000",
+        },
+    )
+    with raw_engine.begin() as connection:
+        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    engine = raw_engine.execution_options(schema_translate_map={None: schema})
+    try:
+        RenderWorker.metadata.create_all(engine, tables=[RenderWorker.__table__, RenderJob.__table__])
+        with _http_runtime(engine, tmp_path, monkeypatch, HttpObjectStorage()) as runtime:
+            monkeypatch.setattr(
+                render_workers,
+                "render_completion_slot",
+                lambda bind, job_id: render_completion_slot(bind, job_id, keepalive_seconds=0.3),
+            )
+            run, job_id, _, _ = make_run(runtime)
+            actual_qc = quality_orchestrator.run_post_render_qc
+            qc_started = threading.Event()
+            qc_release = threading.Event()
+
+            def slow_qc(*args, **kwargs):
+                qc_started.set()
+                assert qc_release.wait(timeout=10)
+                return actual_qc(*args, **kwargs)
+
+            monkeypatch.setattr(quality_orchestrator, "run_post_render_qc", slow_qc)
+
+            worker = RemoteRenderWorker(config(runtime))
+            original_complete = worker.client.complete_job
+            duplicate_statuses = []
+
+            def wrapped_complete(job, payload):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(original_complete, job, payload)
+                    assert qc_started.wait(timeout=15)
+                    try:
+                        # Sleep longer than both idle_in_transaction_session_timeout (1000ms)
+                        # and idle_session_timeout (1000ms) while keeping lock alive.
+                        time.sleep(1.6)
+                        dup = requests.post(
+                            runtime.base + f"/api/v1/render-workers/jobs/{job['job_id']}/complete",
+                            headers={"Authorization": f"Bearer {TOKEN_A}", "X-VisionFlow-Worker-ID": "desktop-a"},
+                            json={"attempt": job["attempt"], **payload},
+                            timeout=5,
+                        )
+                        duplicate_statuses.append((dup.status_code, dup.headers.get("Retry-After")))
+                    finally:
+                        qc_release.set()
+                    return fut.result(timeout=15)
+
+            worker.client.complete_job = wrapped_complete
+            try:
+                assert worker.run_once()
+            finally:
+                worker.shutdown()
+
+            assert duplicate_statuses == [(503, "2")]
+            with Session(engine) as session:
+                job = session.get(RenderJob, job_id)
+                assert job.status == "COMPLETED", job.error_code
+                assert job.output_artifact_ref
+            with render_completion_slot(engine, job_id, keepalive_seconds=0.3) as reacquired:
+                assert reacquired is True
+    finally:
+        with raw_engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        raw_engine.dispose()

@@ -19,7 +19,7 @@ from app.infrastructure.render_job_repository import get_render_job_repository, 
 from app.routers.auth import require_identity
 from production.artifact_storage import get_artifact_storage
 from production.remote_manifest import Checksum, WireModel, PortableRenderManifest
-from production.remote_render import complete_remote_render, remote_render_enabled, try_acquire_render_completion_slot
+from production.remote_render import complete_remote_render, remote_render_enabled, render_completion_slot
 from production.remote_worker_auth import WorkerIdentity, require_render_worker, worker_credentials
 
 router = APIRouter(prefix="/render-workers", tags=["render-workers"])
@@ -245,14 +245,16 @@ def complete(job_id: UUID, payload: Completion, worker=Depends(registered_worker
              session: Session = Depends(get_session), storage=Depends(get_artifact_storage)):
     try:
         job = repo.read_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
-        if not try_acquire_render_completion_slot(session, job_id):
-            raise HTTPException(503, "Render completion in progress", headers={"Retry-After": "2"})
-        job = repo.read_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
+        session.rollback()
+        with render_completion_slot(session.get_bind(), job_id) as acquired:
+            if not acquired:
+                raise HTTPException(503, "Render completion in progress", headers={"Retry-After": "2"})
+            job = repo.read_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
 
-        def lock_job():
-            return repo.locked_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
+            def lock_job():
+                return repo.locked_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
 
-        return complete_remote_render(session, job, lock_job, payload, storage)
+            return complete_remote_render(session, job, lock_job, payload, storage)
     except PermissionError:
         session.rollback()
         raise HTTPException(409, "Job lease is not owned or has expired") from None

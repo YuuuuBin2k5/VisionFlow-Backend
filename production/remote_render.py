@@ -1,17 +1,19 @@
 """Durable handoff and idempotent post-render continuation, owned by the backend."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
 import mimetypes
 import os
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from production.artifact_storage import get_artifact_storage
@@ -311,6 +313,73 @@ def try_acquire_render_completion_slot(session, job_id):
     ))))
 
 
+@contextmanager
+def render_completion_slot(bind, job_id, *, keepalive_seconds: float = 20.0):
+    """Hold a session-level advisory lock across QC without an open transaction.
+
+    Advisory transaction locks force the request DB session to stay idle in
+    transaction while R2 transfers and FFmpeg pixel QC run, which hits
+    idle_in_transaction_session_timeout on Render Free. A committed session
+    lock with periodic lightweight keepalives avoids both transaction and idle
+    session timeouts while still serializing concurrent /complete calls.
+    """
+    from sqlalchemy.engine import Connection
+
+    engine = bind.engine if isinstance(bind, Connection) else bind
+    lock_key = f"visionflow:render-completion:{job_id}"
+    params = {"key": lock_key}
+    stop_event = threading.Event()
+    conn_lock = threading.Lock()
+    lock_conn = engine.connect()
+    keepalive_thread = None
+    acquired = False
+
+    def _keepalive():
+        while not stop_event.wait(keepalive_seconds):
+            with conn_lock:
+                if stop_event.is_set():
+                    break
+                try:
+                    lock_conn.execute(text("SELECT 1"))
+                    lock_conn.commit()
+                except Exception:
+                    break
+
+    try:
+        acquired = bool(lock_conn.scalar(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), params))
+        lock_conn.commit()
+        if not acquired:
+            yield False
+            return
+        if keepalive_seconds and keepalive_seconds > 0:
+            keepalive_thread = threading.Thread(
+                target=_keepalive,
+                name=f"render-complete-keepalive-{job_id}",
+                daemon=True,
+            )
+            keepalive_thread.start()
+        yield True
+    except BaseException:
+        lock_conn.invalidate()
+        raise
+    finally:
+        stop_event.set()
+        if keepalive_thread is not None:
+            keepalive_thread.join(timeout=5)
+        try:
+            if acquired:
+                with conn_lock:
+                    unlocked = lock_conn.scalar(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), params)
+                    if not unlocked:
+                        lock_conn.invalidate()
+                    else:
+                        lock_conn.commit()
+        except Exception:
+            lock_conn.invalidate()
+        finally:
+            lock_conn.close()
+
+
 def _completion_context(job, payload):
     data = dict(job.render_spec_json)
     if job.status == "COMPLETED":
@@ -334,6 +403,12 @@ def complete_remote_render(session, job, lock_job, payload, storage):
     if replay is not None:
         session.commit()
         return replay
+    # Release any active transaction/connection on the request Session before slow
+    # R2 transfers and FFmpeg QC so PostgreSQL idle timeouts never kill it.
+    if hasattr(session, "rollback"):
+        session.rollback()
+    if hasattr(session, "close"):
+        session.close()
     if not storage.object_exists(payload.storage_ref):
         raise ValueError("OUTPUT_NOT_FOUND")
     metadata = storage.metadata(payload.storage_ref)
