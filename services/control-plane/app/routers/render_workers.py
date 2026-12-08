@@ -5,16 +5,21 @@ from datetime import datetime, timezone
 import os
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import Field, model_validator
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.application.authorize_organization import AuthorizeOrganization
+from app.core.config import ConfigurationError
+from app.domain.authorization import Permission
 from app.infrastructure.database import get_session
+from app.infrastructure.membership_repository import SqlAlchemyOrganizationMembershipRepository
 from app.infrastructure.render_job_repository import get_render_job_repository, PostgresRenderWorkerRepository
 from app.routers.auth import require_identity
 from production.artifact_storage import get_artifact_storage
 from production.remote_manifest import Checksum, WireModel, PortableRenderManifest
-from production.remote_render import complete_remote_render, remote_render_enabled
+from production.remote_render import complete_remote_render, remote_render_enabled, try_acquire_render_completion_slot
 from production.remote_worker_auth import WorkerIdentity, require_render_worker, worker_credentials
 
 router = APIRouter(prefix="/render-workers", tags=["render-workers"])
@@ -82,7 +87,11 @@ def repository(session: Session = Depends(get_session)):
 
 
 def registered_worker(identity: WorkerIdentity = Depends(require_render_worker), session: Session = Depends(get_session)):
-    worker = PostgresRenderWorkerRepository(session).get_worker(identity.worker_id)
+    try:
+        worker = PostgresRenderWorkerRepository(session).get_worker(identity.worker_id)
+    except SQLAlchemyError:
+        session.rollback()
+        raise HTTPException(503, "Durable render queue unavailable") from None
     if worker is None or worker.status == "DISABLED":
         raise HTTPException(403, "Worker is not registered or is disabled")
     return WorkerIdentity(worker_id=identity.worker_id, capabilities=tuple(worker.capabilities), status=worker.status)
@@ -96,11 +105,26 @@ def owned(repo, job_id, worker, attempt, allow_completed=False):
 
 
 @router.get("/status")
-def status(identity=Depends(require_identity), session: Session = Depends(get_session)):
+def status(identity=Depends(require_identity), session: Session = Depends(get_session),
+           organization_id: UUID | None = Header(default=None, alias="X-Organization-ID")):
     if identity.subject == "local|anonymous":
         raise HTTPException(401, "Operator authentication required")
+    if organization_id is None:
+        raise HTTPException(422, "X-Organization-ID is required")
+    authorization = AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session))
+    try:
+        authorization.require(identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email)
+    except PermissionError:
+        raise HTTPException(403, "Organization permission denied") from None
     configured = remote_render_enabled() and bool(worker_credentials())
-    return {"configured": configured, "workers": PostgresRenderWorkerRepository(session).list_workers() if configured else []}
+    online_count = 0
+    if configured:
+        try:
+            get_render_job_repository(session)
+            online_count = PostgresRenderWorkerRepository(session).count_online_workers()
+        except (ConfigurationError, SQLAlchemyError):
+            raise HTTPException(503, "Durable render queue unavailable") from None
+    return {"configured": configured, "online_count": online_count}
 
 
 @router.post("/register")
@@ -115,6 +139,9 @@ def register(payload: Registration, identity=Depends(require_render_worker), ses
         )
     except PermissionError:
         raise HTTPException(403, "Worker is disabled") from None
+    except SQLAlchemyError:
+        session.rollback()
+        raise HTTPException(503, "Durable render queue unavailable") from None
     revision = os.getenv("RENDER_GIT_COMMIT", "")
     return {"worker_id": worker.worker_id, "status": worker.status, "heartbeat_seconds": 25,
             "idle_heartbeat_seconds": 60, "lease_seconds": 180,
@@ -123,23 +150,30 @@ def register(payload: Registration, identity=Depends(require_render_worker), ses
 
 @router.post("/heartbeat")
 def heartbeat(payload: Heartbeat, worker=Depends(registered_worker), session: Session = Depends(get_session), repo=Depends(repository)):
-    if payload.job_id:
-        job = owned(repo, payload.job_id, worker, payload.attempt, allow_completed=True)
-        if job.status != "COMPLETED":
-            repo.heartbeat_job(job.id, worker.worker_id, attempt=payload.attempt)
-        else:
-            session.commit()
-    PostgresRenderWorkerRepository(session).heartbeat_worker(worker.worker_id)
+    try:
+        if payload.job_id:
+            job = owned(repo, payload.job_id, worker, payload.attempt, allow_completed=True)
+            if job.status != "COMPLETED":
+                repo.heartbeat_job(job.id, worker.worker_id, attempt=payload.attempt)
+            else:
+                session.commit()
+        PostgresRenderWorkerRepository(session).heartbeat_worker(worker.worker_id)
+    except SQLAlchemyError:
+        session.rollback()
+        raise HTTPException(503, "Durable render queue unavailable") from None
     return {"status": "ONLINE"}
 
 
 @router.post("/jobs/claim")
-def claim(worker=Depends(registered_worker), repo=Depends(repository)):
-    repo.release_expired_jobs()
+def claim(worker=Depends(registered_worker), session: Session = Depends(get_session), repo=Depends(repository)):
     try:
+        repo.release_expired_jobs()
         job = repo.claim_next_job(worker.worker_id)
     except PermissionError:
         raise HTTPException(409, "Worker must heartbeat before claiming") from None
+    except SQLAlchemyError:
+        session.rollback()
+        raise HTTPException(503, "Durable render queue unavailable") from None
     if job is None:
         return Response(status_code=204)
     return {"job_id": str(job.id), "run_id": job.run_id, "attempt": job.attempt}
@@ -192,6 +226,13 @@ def output_upload(job_id: UUID, payload: OutputUpload, worker=Depends(registered
     authorized = {**payload.model_dump(), "storage_ref": ref}
     if data.get("authorized_upload", {}).get("attempt") == job.attempt and data["authorized_upload"] != authorized:
         raise HTTPException(409, "This attempt already authorized a different output")
+    if data.get("authorized_upload") == authorized and storage.object_exists(ref):
+        metadata = storage.metadata(ref)
+        if (metadata.get("ContentLength") == payload.file_size_bytes
+                and (metadata.get("Metadata") or {}).get("sha256") == payload.checksum_sha256):
+            response = storage.presigned_upload(ref, payload.checksum_sha256)
+            session.commit()
+            return {**response, "uploaded_candidate": True}
     response = storage.presigned_upload(ref, payload.checksum_sha256)
     data["authorized_upload"] = authorized
     job.render_spec_json = data
@@ -202,9 +243,22 @@ def output_upload(job_id: UUID, payload: OutputUpload, worker=Depends(registered
 @router.post("/jobs/{job_id}/complete")
 def complete(job_id: UUID, payload: Completion, worker=Depends(registered_worker), repo=Depends(repository),
              session: Session = Depends(get_session), storage=Depends(get_artifact_storage)):
-    job = owned(repo, job_id, worker, payload.attempt, allow_completed=True)
     try:
-        return complete_remote_render(session, job, payload, storage)
+        job = repo.read_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
+        if not try_acquire_render_completion_slot(session, job_id):
+            raise HTTPException(503, "Render completion in progress", headers={"Retry-After": "2"})
+        job = repo.read_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
+
+        def lock_job():
+            return repo.locked_owned_job(job_id, worker.worker_id, payload.attempt, allow_completed=True)
+
+        return complete_remote_render(session, job, lock_job, payload, storage)
+    except PermissionError:
+        session.rollback()
+        raise HTTPException(409, "Job lease is not owned or has expired") from None
+    except HTTPException:
+        session.rollback()
+        raise
     except ValueError as exc:
         session.rollback()
         safe = str(exc) if str(exc).startswith("OUTPUT_") else "OUTPUT_INVALID"

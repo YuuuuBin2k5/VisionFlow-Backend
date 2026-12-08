@@ -1,5 +1,7 @@
 # 🌐 01. Backend System Overview & Pro Developer Use-Case Specification
 
+> **Định hướng chuẩn hóa 03/12/2026:** Xem [Architecture Handbook](../../docs/architecture/README.md) cho kiến trúc mục tiêu và quy tắc triển khai thống nhất. Nội dung bên dưới là tài liệu tham khảo theo thời điểm; đối chiếu code và báo cáo hiện trạng trước khi áp dụng. Không coi mô tả tính năng là bằng chứng đã nghiệm thu runtime.
+
 ## 📌 1. Executive Summary & Core Value Proposition
 **VisionFlow Backend Core** là hệ thống Microservices & Asynchronous Worker Pipeline chịu trách nhiệm tự động hóa việc bóc tách, biên dịch, lồng tiếng và sản xuất video ngắn chất lượng cao (Shorts / Reels / TikTok).
 

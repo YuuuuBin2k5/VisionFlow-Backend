@@ -7,11 +7,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 from pathlib import Path
+from datetime import datetime, timezone
 import os
 import uuid
 import json
 import subprocess
-from fastapi import APIRouter, HTTPException, Query, status, UploadFile, File
+from fastapi import APIRouter, Header, HTTPException, Query, status, UploadFile, File
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from production.contracts import (
@@ -43,6 +44,7 @@ from production.input_normalizer import InputNormalizer
 from production.orchestrator import orchestrator
 from production.pilot_learning import pilot_learning_service
 from production.repositories.run_repository import run_repository
+from production.tenant_scope import upload_root, actor, current_scope
 
 
 router = APIRouter(prefix="/production", tags=["Auto Production"])
@@ -72,7 +74,9 @@ class InvalidatePayload(BaseModel):
     reason: str  # e.g. "visuals_changed", "voice_changed"
 
 
-async def _handle_create_run(payload: CreateRunPayload) -> ProductionRun:
+async def _handle_create_run(payload: CreateRunPayload, idempotency_key: str | None = None) -> ProductionRun:
+    if {"editorial_schedule", "channel_profile_snapshot"}.intersection(payload.overrides or {}):
+        raise HTTPException(422, "Schedule metadata is assigned by the Control Plane.")
     if not payload.instruction and not payload.sources and not payload.raw_script and not payload.structured_payload:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -98,23 +102,40 @@ async def _handle_create_run(payload: CreateRunPayload) -> ProductionRun:
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid request input: {e}")
 
+    from app.application.create_short_form import IdempotencyKeyConflict
+    from app.application.production_intake import accept_production_run, durable_production_enabled
+    if durable_production_enabled():
+        from production.blocking import run_blocking
+        try:
+            return await run_blocking(accept_production_run, normalized_request, idempotency_key)
+        except IdempotencyKeyConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     run = orchestrator.create_run(normalized_request)
     await orchestrator.start_run(run.id)
     return run
 
 
 def _handle_get_run(run_id: str) -> ProductionRun:
-    run = run_repository.get(run_id)
+    from app.application.production_intake import durable_production_enabled, get_production_snapshot, project_youtube_publication
+    durable = get_production_snapshot(run_id) if durable_production_enabled() else None
+    run = durable or run_repository.get(run_id)
     from production.remote_render import remote_render_enabled, load_remote_run
     if remote_render_enabled() or run is None:
-        remote = load_remote_run(run_id)
+        remote = load_remote_run(run_id, include_pending_narration=True)
         if remote:
-            # Preserve later operator decisions in the existing review repository.
-            if not run or not run.human_review:
-                run = remote
+            # Remote review decisions commit to this same PostgreSQL snapshot.
+            # A local historical approval cannot override a newer render/edit.
+            run = remote
     if not run:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found")
-    return run
+    from production.tenant_scope import owns
+    if not owns(run.organization_id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    return project_youtube_publication(run) if durable is not None else run
 
 
 def _handle_get_pilot_run_summary(run_id: str) -> Dict[str, Any]:
@@ -220,19 +241,25 @@ def _handle_review_run(run_id: str) -> ProductionRun:
 
 
 def _handle_playback(run_id: str):
+    return _signed_render_playback(_handle_get_run(run_id))
+
+
+def _signed_render_playback(run: ProductionRun):
     from datetime import datetime, timezone, timedelta
     from production.artifact_storage import get_artifact_storage
     from production.review_media import http_media
-    run = _handle_get_run(run_id)
     artifact = run.render_artifact
     if not artifact or not artifact.storage_ref or artifact.duration_seconds <= 0:
         raise HTTPException(409, 'Chưa có bản render có thể phát')
-    if run.status.value not in {'RENDERED', 'QC_RUNNING', 'HUMAN_REVIEW_PENDING', 'READY', 'APPROVED', 'CHANGES_REQUESTED', 'PUBLISHED'}:
+    if run.status.value not in {'RENDERED', 'QC_RUNNING', 'HUMAN_REVIEW_PENDING', 'NEEDS_REVIEW', 'READY', 'APPROVED', 'CHANGES_REQUESTED', 'PUBLISHED'}:
         raise HTTPException(409, 'Bản render không còn hợp lệ với timeline hiện tại')
     try:
         storage = get_artifact_storage()
         metadata = storage.metadata(artifact.storage_ref)
-        if int(metadata.get('ContentLength', 0)) <= 0 or metadata.get('ContentType', '').split(';')[0] != 'video/mp4':
+        length = int(metadata.get('ContentLength', 0))
+        if (length <= 0 or metadata.get('ContentType', '').split(';')[0] != 'video/mp4'
+                or (artifact.file_size_bytes and length != artifact.file_size_bytes)
+                or (artifact.checksum_sha256 and (metadata.get('Metadata') or {}).get('sha256') != artifact.checksum_sha256)):
             raise ValueError('INVALID_MP4_METADATA')
         url = http_media(storage.presigned_download(artifact.storage_ref))
         if not url:
@@ -289,7 +316,12 @@ async def _handle_retry_stage(run_id: str, payload: RetryStagePayload):
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Stage '{payload.stage_name}' does not exist in run stages: {stage_names}",
         )
-    await orchestrator.retry_stage(run_id, payload.stage_name)
+    try:
+        await orchestrator.retry_stage(run_id, payload.stage_name)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+    except OSError:
+        raise HTTPException(503, 'Không thể lưu trạng thái retry. Vui lòng thử lại.') from None
     updated = run_repository.get(run_id)
     return updated
 
@@ -331,9 +363,10 @@ async def _handle_upload_source(file: UploadFile = File(...)) -> Dict[str, Any]:
     payload = await file.read()
     if not payload:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Uploaded source is empty")
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    uploads_dir = upload_root() if current_scope() else UPLOADS_DIR
+    uploads_dir.mkdir(parents=True, exist_ok=True)
     source_id = f"src_{uuid.uuid4().hex[:12]}"
-    target = UPLOADS_DIR / f"{source_id}{suffix}"
+    target = uploads_dir / f"{source_id}{suffix}"
     target.write_bytes(payload)
     return {"source_id": source_id, "kind": "video", "file_ref": str(target), "rights_state": "UNKNOWN", "provenance": "USER", "filename": filename}
 
@@ -345,7 +378,8 @@ def _handle_delete_uploaded_source(source_id: str) -> Dict[str, Any]:
     ):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid source identifier")
 
-    uploads_root = UPLOADS_DIR.resolve()
+    from production.tenant_scope import current_scope
+    uploads_root = upload_root() if current_scope() else UPLOADS_DIR.resolve()
     matches = [path for path in uploads_root.glob(f"{source_id}.*") if path.is_file()]
     if not matches:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded source not found")
@@ -578,8 +612,7 @@ def _handle_get_video(run_id: str):
 
     if run.render_artifact.storage_ref:
         from fastapi.responses import RedirectResponse
-        from production.artifact_storage import get_artifact_storage
-        return RedirectResponse(get_artifact_storage().presigned_download(run.render_artifact.storage_ref), status_code=307)
+        return RedirectResponse(_signed_render_playback(run)['playback_url'], status_code=307)
     file_path = getattr(run.render_artifact, "internal_file_path", None)
     if not file_path or not os.path.exists(file_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rendered video file not found on disk")
@@ -599,13 +632,26 @@ def _handle_trigger_auto_fix(run_id: str):
 
 
 def _handle_list_runs(limit: int = 20) -> List[ProductionRun]:
-    return run_repository.list_all(limit=int(limit))
+    from app.application.production_intake import durable_production_enabled, list_production_snapshots
+    limit = max(1, min(int(limit), 100))
+    legacy = run_repository.list_all(limit=limit)
+    if not durable_production_enabled():
+        return legacy
+    durable = list_production_snapshots(limit)
+    candidates = {run.id: run for run in [*legacy, *durable]}
+    return sorted(candidates.values(), key=lambda run: run.created_at, reverse=True)[:limit]
+
+
+async def _create_run_api(
+    payload: CreateRunPayload, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> ProductionRun:
+    return await _handle_create_run(payload, idempotency_key)
 
 
 # Register routes on both routers (/production and /auto-production)
 for r in [router, auto_production_router]:
     r.add_api_route('/voices', _handle_voices, methods=['GET'])
-    r.add_api_route("/runs", _handle_create_run, methods=["POST"], response_model=ProductionRun, status_code=status.HTTP_201_CREATED)
+    r.add_api_route("/runs", _create_run_api, methods=["POST"], response_model=ProductionRun, status_code=status.HTTP_201_CREATED)
     r.add_api_route("/runs", _handle_list_runs, methods=["GET"], response_model=List[ProductionRun])
     r.add_api_route("/runs/{run_id}", _handle_review_run, methods=["GET"], response_model=ProductionRun)
     r.add_api_route("/runs/{run_id}/playback", _handle_playback, methods=["GET"])
@@ -640,11 +686,43 @@ for r in [router, auto_production_router]:
 @auto_production_router.post("/runs/{run_id}/cancel")
 async def cancel_production_run(run_id: str):
     """Cancel an active production run."""
-    run = run_repository.get(run_id)
-    if not run:
+    _handle_get_run(run_id)  # Includes durable remote runs after cache loss.
+    try:
+        cancelled = await orchestrator.cancel_run(run_id)
+    except PermissionError:
+        raise HTTPException(404, 'Run not found') from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    if not cancelled:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found")
-    await orchestrator.cancel_run(run_id)
     return {"success": True, "message": f"Run {run_id} cancelled"}
+
+
+class ResumeSubmissionPayload(BaseModel):
+    expected_revision: int = Field(ge=0)
+
+
+@router.post('/runs/{run_id}/resume')
+@auto_production_router.post('/runs/{run_id}/resume')
+async def resume_production_run(run_id: str, payload: ResumeSubmissionPayload):
+    import asyncio
+    await asyncio.to_thread(_handle_get_run, run_id)
+    try:
+        return await orchestrator.request_resume(run_id, payload.expected_revision)
+    except ValueError as exc:
+        code = str(exc).split(':', 1)[0]
+        messages = {
+            'STALE_RUN_REVISION': 'Trạng thái đã thay đổi. Hãy tải lại phiên trước khi tiếp tục.',
+            'RUN_EXECUTION_BUSY': 'Phiên xử lý vẫn đang chạy. Hãy chờ kết quả hiện tại.',
+            'EXECUTION_OUTCOME_UNRESOLVED': 'Chưa xác định kết quả của lần xử lý trước. Hãy đối soát trước khi chạy lại để tránh phát sinh phí trùng.',
+            'EXECUTION_SCOPE_MISSING': 'Phiên cũ chưa lưu phạm vi xử lý. Hãy chọn render hoặc thử lại bước cần thiết.',
+            'EXECUTION_SCOPE_CHANGED': 'Nội dung hoặc phạm vi đã thay đổi. Hãy tải lại và chọn thao tác cho phiên hiện tại.',
+            'EXECUTION_SCOPE_INVALID': 'Phạm vi xử lý đã lưu không hợp lệ. Hãy chọn lại thao tác cần thực hiện.',
+            'EXECUTION_CHECKPOINT_MISSING': 'Thiếu dữ liệu của bước đã lưu. Hãy kiểm tra và thử lại bước cần thiết.',
+            'CHECKPOINT_FAILED_USE_RETRY': 'Một bước đã thất bại. Hãy xử lý lỗi rồi chọn thử lại bước đó.',
+        }
+        raise HTTPException(409, messages.get(code, 'Chưa thể tiếp tục phiên này. Hãy tải lại và kiểm tra lỗi.'),
+            headers={'X-VisionFlow-Error-Code': code if code in messages else 'RESUME_CONFLICT'}) from None
 
 
 @router.get("/config")
@@ -660,6 +738,8 @@ async def get_production_config():
 # Handler implementations for Phase 7
 from production.contracts import HumanReviewRatings, HumanReviewRecord
 from production.human_review import human_review_service, HumanReviewError
+from production.editorial_assessment import EditorialAssessmentRequest, record_editorial_assessment
+from app.application.technical_recheck import TechnicalRecheckRequest
 from production.publishing_bridge import publishing_bridge, PublicationRequest, PublishingSafetyError
 from production.storage_lifecycle import storage_lifecycle
 from production.render_queue import render_queue
@@ -667,6 +747,8 @@ from worker.config.render_profile import resolve_ffmpeg_exe, resolve_ffprobe_exe
 
 
 class ReviewSubmissionPayload(BaseModel):
+    expected_revision: Optional[int] = Field(default=None, ge=0)
+    expected_artifact_sha256: Optional[str] = None
     reviewer: str
     ratings: Optional[HumanReviewRatings] = None
     decision: str = "APPROVED"  # APPROVED or CHANGES_REQUESTED
@@ -681,6 +763,9 @@ class PublishSubmissionPayload(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     override_auto_publish: bool = False
+    publisher_connection_id: uuid.UUID | None = None
+    expected_revision: Optional[int] = Field(default=None, ge=0)
+    expected_artifact_sha256: Optional[str] = None
 
 
 class InterventionPayload(BaseModel):
@@ -699,10 +784,13 @@ class ScriptEditPayload(BaseModel):
 
 
 def _handle_submit_review(run_id: str, payload: ReviewSubmissionPayload) -> HumanReviewRecord:
+    if payload.decision == "APPROVED" and (payload.expected_revision is None or not payload.expected_artifact_sha256):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Current revision and artifact checksum are required for approval; refresh the run")
     try:
         return human_review_service.submit_review(
             run_id=run_id,
-            reviewer=payload.reviewer,
+            reviewer=actor(payload.reviewer),
             ratings=payload.ratings,
             decision=payload.decision,
             notes=payload.notes,
@@ -710,6 +798,8 @@ def _handle_submit_review(run_id: str, payload: ReviewSubmissionPayload) -> Huma
             scene_feedback=payload.scene_feedback,
             review_source=ReviewSource.REAL_OPERATOR,
             client_source="production_ui",
+            expected_revision=payload.expected_revision,
+            expected_artifact_sha256=payload.expected_artifact_sha256,
         )
     except HumanReviewError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -722,8 +812,39 @@ def _handle_get_review(run_id: str) -> HumanReviewRecord:
     return rec
 
 
+def _handle_editorial_assessment(run_id: str, payload: EditorialAssessmentRequest):
+    from app.application.production_intake import durable_production_enabled, get_production_snapshot
+    from production.remote_render import remote_render_enabled
+    from production.review_actions import edit_run
+
+    if not durable_production_enabled() or not remote_render_enabled() or get_production_snapshot(run_id) is None:
+        raise HTTPException(409, "Editorial assessment requires a durable remote render.")
+    try:
+        with edit_run(run_id, require_remote=True, evaluate_delegation=True) as run:
+            record_editorial_assessment(run, payload, actor())
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _handle_review_run(run_id)
+
+
 def _handle_get_review_dataset() -> List[Dict[str, Any]]:
     return human_review_service.export_dataset()
+
+
+async def _handle_technical_recheck(run_id: str, payload: TechnicalRecheckRequest):
+    from app.application.technical_recheck import recheck_remote_technical_quality
+    from production.blocking import run_blocking
+    from production.remote_render import remote_render_enabled
+
+    if not remote_render_enabled():
+        raise HTTPException(409, "REMOTE_EXPORT_REQUIRED")
+    try:
+        await run_blocking(recheck_remote_technical_quality, run_id, payload)
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    except OSError:
+        raise HTTPException(503, "Không tải được bản render để kiểm tra lại.") from None
+    return _handle_get_run(run_id)
 
 
 def _handle_record_intervention(run_id: str, payload: InterventionPayload) -> ManualInterventionRecord:
@@ -735,7 +856,7 @@ def _handle_record_intervention(run_id: str, payload: InterventionPayload) -> Ma
             description=payload.description,
             before_value=payload.before_value,
             after_value=payload.after_value,
-            operator_id=payload.operator_id,
+            operator_id=actor(payload.operator_id),
             intervention_source=InterventionSource.REAL_OPERATOR,
         )
     except Exception as e:
@@ -748,7 +869,7 @@ def _handle_script_edit(run_id: str, payload: ScriptEditPayload) -> ScriptDiffGr
         return pilot_learning_service.record_script_edit(
             run_id=run_id,
             edited_script_plan=script_plan,
-            operator_id=payload.operator_id,
+            operator_id=actor(payload.operator_id),
             categories=payload.categories,
         )
     except Exception as e:
@@ -765,7 +886,7 @@ def _handle_get_recommendations(channel_id: str) -> List[ChannelProfileRecommend
 
 def _handle_approve_recommendation(channel_id: str, rec_id: str) -> Dict[str, Any]:
     try:
-        ok = pilot_learning_service.apply_recommendation(channel_id, rec_id)
+        ok = pilot_learning_service.apply_recommendation(channel_id, rec_id, operator_id=actor())
         return {"success": ok, "recommendation_id": rec_id, "status": "APPROVED"}
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -773,7 +894,7 @@ def _handle_approve_recommendation(channel_id: str, rec_id: str) -> Dict[str, An
 
 def _handle_reject_recommendation(channel_id: str, rec_id: str) -> Dict[str, Any]:
     try:
-        ok = pilot_learning_service.reject_recommendation(rec_id)
+        ok = pilot_learning_service.reject_recommendation(rec_id, operator_id=actor())
         return {"success": ok, "recommendation_id": rec_id, "status": "REJECTED"}
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -785,9 +906,28 @@ def _handle_list_pilot_runs(limit: int = 50) -> List[ProductionRun]:
 
 
 def _handle_publish_run(run_id: str, payload: PublishSubmissionPayload):
-    run = run_repository.get(run_id)
-    if not run:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found")
+    run = _handle_get_run(run_id)
+    from app.application.production_intake import durable_production_enabled, get_production_snapshot
+    if durable_production_enabled() and get_production_snapshot(run_id) is not None:
+        from app.application.advance_workflow import WorkflowStateConflict
+        from app.application.production_publication import request_production_publication
+        if (payload.platform.lower() != "youtube" or payload.override_auto_publish
+                or not payload.publisher_connection_id or payload.title is not None or payload.description is not None):
+            raise HTTPException(422, "Select a YouTube connection and use the approved publication metadata")
+        try:
+            result = request_production_publication(
+                run_id,
+                payload.publisher_connection_id,
+                expected_revision=payload.expected_revision,
+                expected_artifact_sha256=payload.expected_artifact_sha256,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (WorkflowStateConflict, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if result is None:
+            raise HTTPException(404, "Production workflow not found")
+        return result
     title = payload.title or (run.script_plan.title if run.script_plan else "VisionFlow Short")
     desc = payload.description or (run.script_plan.full_script[:200] if run.script_plan else "")
     req = PublicationRequest(
@@ -797,6 +937,8 @@ def _handle_publish_run(run_id: str, payload: PublishSubmissionPayload):
         title=title,
         description=desc,
         override_auto_publish=payload.override_auto_publish,
+        expected_revision=payload.expected_revision,
+        expected_artifact_sha256=payload.expected_artifact_sha256,
     )
     try:
         return publishing_bridge.request_publication(req, run=run)
@@ -805,23 +947,25 @@ def _handle_publish_run(run_id: str, payload: PublishSubmissionPayload):
 
 
 def _handle_health_check() -> Dict[str, Any]:
-    ffmpeg_p = resolve_ffmpeg_exe()
-    ffprobe_p = resolve_ffprobe_exe()
-    ffmpeg_ok = os.path.exists(ffmpeg_p.replace('"', ''))
-    ffprobe_ok = os.path.exists(ffprobe_p.replace('"', ''))
-
-    storage_stats = storage_lifecycle.get_storage_stats()
-    queue_status = render_queue.concurrency.get_status()
-
+    def inspect_tool(resolver):
+        try:
+            result = subprocess.run([resolver(), '-version'], capture_output=True, text=True, timeout=4)
+            if result.returncode == 0 and result.stdout.strip():
+                return {'available': True, 'check_status': 'PASS', 'version': result.stdout.splitlines()[0]}
+            return {'available': False, 'check_status': 'FAIL'}
+        except Exception:
+            return {'available': False, 'check_status': 'FAIL'}
+    ffmpeg = inspect_tool(resolve_ffmpeg_exe)
+    ffprobe = inspect_tool(resolve_ffprobe_exe)
     return {
-        "status": "HEALTHY" if (ffmpeg_ok and ffprobe_ok) else "DEGRADED",
+        "status": "NOT_EVALUATED" if ffmpeg['available'] and ffprobe['available'] else "DEGRADED",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "components": {
-            "ffmpeg": {"available": ffmpeg_ok, "path": ffmpeg_p},
-            "ffprobe": {"available": ffprobe_ok, "path": ffprobe_p},
-            "database": {"connected": True, "type": "local_resilient_json"},
-            "storage": {"tiers": list(storage_stats.keys())},
-            "render_queue": {"concurrency": queue_status},
+            "ffmpeg": ffmpeg,
+            "ffprobe": ffprobe,
+            "database": {"connected": None, "check_status": "NOT_EVALUATED"},
+            "storage": {"check_status": "NOT_EVALUATED"},
+            "render_queue": {"check_status": "NOT_EVALUATED"},
         },
     }
 
@@ -835,21 +979,29 @@ def _handle_observability_metrics() -> Dict[str, Any]:
         status_counts[st] = status_counts.get(st, 0) + 1
 
     ready_count = status_counts.get("READY", 0) + status_counts.get("APPROVED", 0)
-    ready_rate = round(ready_count / max(1, total_runs) * 100.0, 1)
+    ready_rate = round(ready_count / total_runs * 100.0, 1) if total_runs else None
+    active_jobs = render_queue.list_active_jobs()
+    if current_scope():
+        active_jobs = [job for job in active_jobs if run_repository.get(job.run_id)]
 
     return {
         "total_runs_recorded": total_runs,
         "ready_rate_pct": ready_rate,
         "status_distribution": status_counts,
-        "active_queue_jobs": len(render_queue.list_active_jobs()),
-        "storage": storage_lifecycle.get_storage_stats(),
+        "active_queue_jobs": len(active_jobs),
+        "storage": {"check_status": "NOT_EVALUATED", "scope": "organization"} if current_scope() else storage_lifecycle.get_storage_stats(),
     }
 
 
 def _handle_get_thumbnail(run_id: str, filename: str) -> FileResponse:
+    _handle_get_run(run_id)
     from production.thumbnail_generator import THUMBNAIL_LOCAL_DIR
-    thumb_path = THUMBNAIL_LOCAL_DIR / run_id / filename
-    if not thumb_path.exists() or not thumb_path.is_file():
+    import re
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', filename) or filename in {'.', '..'}:
+        raise HTTPException(status_code=404, detail='Thumbnail not found')
+    root = (THUMBNAIL_LOCAL_DIR / run_id).resolve()
+    thumb_path = (root / filename).resolve()
+    if thumb_path.parent != root or not thumb_path.is_file():
         raise HTTPException(status_code=404, detail="Thumbnail not found")
     media_type = "image/svg+xml" if filename.endswith(".svg") else "image/jpeg"
     return FileResponse(path=str(thumb_path), media_type=media_type)
@@ -862,6 +1014,8 @@ for r in [router, auto_production_router]:
     r.add_api_route("/runs/{run_id}/pilot-summary", _handle_get_pilot_run_summary, methods=["GET"])
     r.add_api_route("/runs/{run_id}/review", _handle_submit_review, methods=["POST"], response_model=HumanReviewRecord)
     r.add_api_route("/runs/{run_id}/review", _handle_get_review, methods=["GET"], response_model=HumanReviewRecord)
+    r.add_api_route("/runs/{run_id}/editorial-assessment", _handle_editorial_assessment, methods=["POST"], response_model=ProductionRun)
+    r.add_api_route("/runs/{run_id}/technical-recheck", _handle_technical_recheck, methods=["POST"], response_model=ProductionRun)
     r.add_api_route("/reviews/dataset", _handle_get_review_dataset, methods=["GET"])
     r.add_api_route("/runs/{run_id}/interventions", _handle_record_intervention, methods=["POST"], response_model=ManualInterventionRecord)
     r.add_api_route("/runs/{run_id}/script-edit", _handle_script_edit, methods=["POST"], response_model=ScriptDiffGroundTruth)

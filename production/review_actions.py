@@ -1,7 +1,12 @@
 """Scoped human review edits; never runs research, script generation or publishing."""
 from contextlib import contextmanager
+import logging
 from production.contracts import ManualInterventionRecord, InterventionSource, ProductionRunStatus
 from production.repositories.run_repository import run_repository
+
+
+class SkipRunEdit(Exception):
+    """Internal signal to end an edit_run block cleanly without mutating persistence."""
 
 
 def guard_review_transaction(db, run_id):
@@ -11,7 +16,8 @@ def guard_review_transaction(db, run_id):
 
 
 @contextmanager
-def edit_run(run_id, invalidate=False):
+def edit_run(run_id, invalidate=False, require_remote=False, synchronize_review=False, evaluate_delegation=False,
+             replace_quality_report_id=None):
     from production.remote_render import remote_render_enabled
     from production.production_controller import _handle_get_run
     db = job = None
@@ -23,17 +29,36 @@ def edit_run(run_id, invalidate=False):
             from app.infrastructure.models import RenderJob
             db = Session(get_engine())
             guard_review_transaction(db, run_id)
-            job = db.scalar(select(RenderJob).where(RenderJob.run_id == run_id).order_by(RenderJob.created_at.desc()).limit(1).with_for_update())
+            job = db.scalar(select(RenderJob).where(RenderJob.run_id == run_id)
+                .order_by(RenderJob.created_at.desc(), RenderJob.id.desc()).limit(1)
+                .with_for_update().execution_options(populate_existing=True))
+            if require_remote and job is None:
+                raise ValueError('REMOTE_RENDER_RECEIPT_REQUIRED: No durable render snapshot to review')
             if job and job.status in {'CLAIMED', 'DOWNLOADING', 'RENDERING', 'UPLOADING'}:
                 raise ValueError('Worker đang xử lý. Chờ render hoàn tất trước khi sửa visual/voice.')
-        run = _handle_get_run(run_id).model_copy(deep=True)
-        yield run
+        # Use the row we locked, not a second session or a stale JSON cache.
+        if job:
+            from production.contracts import ProductionRun
+            from production.tenant_scope import owns
+            run = ProductionRun.model_validate(job.render_spec_json['run_snapshot'])
+            if not owns(run.organization_id):
+                raise PermissionError('Run does not belong to the active organization')
+        else:
+            run = _handle_get_run(run_id).model_copy(deep=True)
+        try:
+            yield run
+        except SkipRunEdit:
+            if db:
+                db.rollback()
+            return
         if invalidate:
             run.review_revision += 1
             run.render_artifact = None
             run.output_video_url = None
             run.quality_report = None
             run.human_review = None
+            from production.contracts import PublicationStatus
+            run.publication_status = PublicationStatus.NOT_APPROVED
             run.status = ProductionRunStatus.EDITOR_PLAN_READY
             run.error_message = None
             run.quality_score = None
@@ -42,17 +67,45 @@ def edit_run(run_id, invalidate=False):
                 job.status = 'CANCELLED'
                 job.retryable = False
         if job:
+            if invalidate or (synchronize_review and run.human_review and run.human_review.is_operator_review):
+                from app.infrastructure.production_export_repository import synchronize_production_review
+                synchronize_production_review(db, run, job.id, revoking=invalidate)
+            if evaluate_delegation:
+                from app.infrastructure.production_export_repository import stage_publication_after_editorial_assessment
+
+                stage_publication_after_editorial_assessment(db, run, job.id)
+            if replace_quality_report_id is not None:
+                from app.infrastructure.production_export_repository import replace_export_quality_report
+
+                replace_export_quality_report(db, run, job.id, replace_quality_report_id)
+                from production.orchestrator import orchestrator
+
+                for stage in run.stages:
+                    if stage.stage_name == "final_qc":
+                        stage.output_json = run.quality_report.model_dump(mode="json")
+                        stage.output_hash = orchestrator.compute_input_hash(stage.output_json)
+                        stage.result_status = run.status
+            if evaluate_delegation or replace_quality_report_id is not None:
+                completion = {**job.render_spec_json.get("completion", {}), "run_status": run.status.value}
+                job.render_spec_json = {**job.render_spec_json, "completion": completion}
             job.render_spec_json = {**job.render_spec_json, 'run_snapshot': run.model_dump(mode='json')}
             db.commit()
-        run_repository.update(run)
+        if job:
+            try:
+                run_repository.update(run)
+            except OSError:
+                logging.getLogger(__name__).warning('Local run cache unavailable for %s; PostgreSQL commit retained', run_id)
+        else:
+            run_repository.update(run)
     finally:
         if db:
             db.close()
 
 
 def intervention(run, kind, description):
+    from production.tenant_scope import actor
     run.manual_interventions.append(ManualInterventionRecord(run_id=run.id, intervention_type=kind,
-        intervention_source=InterventionSource.REAL_OPERATOR, description=description, operator_id='operator'))
+        intervention_source=InterventionSource.REAL_OPERATOR, description=description, operator_id=actor()))
 
 
 def resolution_for(run, scene_id, shot_order):
@@ -231,14 +284,8 @@ async def change_voice(run_id, voice_code):
 
 def render_review(run_id):
     """Explicit operator render of the saved timeline, with remote queue or direct render fallback."""
-    from sqlalchemy import select
-    from sqlalchemy.orm import Session
-    from app.infrastructure.database import get_engine
-    from app.infrastructure.models import RenderJob
     from production.production_controller import _handle_get_run
     from production.remote_render import remote_render_enabled, enqueue_remote_render
-    from production.render_handoff import render_handoff
-    from production.contracts import ProductionRunStatus
     from production.repositories.run_repository import run_repository
     import threading
 
@@ -246,38 +293,71 @@ def render_review(run_id):
     if not run.editor_plan:
         raise ValueError('Chưa có EditorPlan để render. Vui lòng kiểm tra kịch bản và phân cảnh.')
 
-    # Ensure plan is marked ready to render
-    run.editor_plan.is_render_ready = True
-    if run.render_artifact:
-        # Clear previous artifact to allow re-render on updated visuals/voice
-        run.render_artifact = None
-        run.output_video_url = None
+    if remote_render_enabled():
+        job = enqueue_remote_render(run, retry_failed=True)
+        return {'job_id': str(job.id), 'status': job.status}
+
+    # Development local adapter uses the same stage executor and QC as initial
+    # execution/retry. No second renderer thread may own business state.
+    from contextvars import copy_context
+    from production.orchestrator import orchestrator
+    from production.contracts import ProductionStageRun, PublicationStatus
+    import asyncio
+    import uuid
+    with run_repository._write_lock:
+        current = run_repository.get(run_id)
+        if not current:
+            raise ValueError('Run not found')
+        if current.status == ProductionRunStatus.CANCELLED:
+            raise ValueError('RUN_CANCELLED: Create a new run instead of reviving cancelled work')
+        if current.status == ProductionRunStatus.RENDERING:
+            return {'job_id': f'direct_{run_id}:review{current.review_revision}', 'status': 'RENDERING'}
+        execution_lock = orchestrator._execution_locks.get(run_id)
+        if execution_lock and execution_lock.locked():
+            raise ValueError('RUN_EXECUTION_BUSY')
+        run = current.model_copy(deep=True)
+        run.review_revision += 1
+        run.editor_plan.is_render_ready = True
+        run.render_artifact = run.output_video_url = run.quality_report = run.human_review = None
+        run.quality_score = None
+        run.publication_status = PublicationStatus.NOT_APPROVED
+        run.blocker_count = 0
+        run.error_message = None
+        run.status = ProductionRunStatus.RENDERING
+        for name in ('render_handoff', 'final_qc'):
+            run.stages = [stage for stage in run.stages if stage.stage_name != name]
+            run.stages.append(ProductionStageRun(id=uuid.uuid4().hex, run_id=run_id, stage_name=name))
+        from production.execution_intent import bind_execution_intent
+        bind_execution_intent(run, ['render_handoff', 'final_qc'])
         run_repository.update(run)
 
-    if remote_render_enabled():
-        with Session(get_engine()) as db:
-            guard_review_transaction(db, run_id)
-            latest = db.scalar(select(RenderJob).where(RenderJob.run_id == run_id).order_by(RenderJob.created_at.desc()).limit(1).with_for_update())
-            if latest and latest.status in {'WAITING_FOR_WORKER', 'QUEUED', 'RETRYING', 'CLAIMED', 'DOWNLOADING', 'RENDERING', 'UPLOADING'}:
-                return {'job_id': str(latest.id), 'status': latest.status}
-            job = enqueue_remote_render(run, session=db)
-            return {'job_id': str(job.id), 'status': job.status}
-
-    # Direct local render fallback if remote worker queue is disabled
-    run.status = ProductionRunStatus.RENDERING
-    run_repository.update(run)
-
-    def _do_direct_render():
+    def execute_local():
         try:
-            artifact = render_handoff.render(run.editor_plan, run_id=run.id)
-            run.render_artifact = artifact
-            run.output_video_url = artifact.output_path_ref
-            run.status = ProductionRunStatus.RENDERED
-            run_repository.update(run)
+            asyncio.run(orchestrator._execute_pipeline(run_id, selected_stages=['render_handoff', 'final_qc']))
         except Exception as exc:
-            run.status = ProductionRunStatus.RENDER_FAILED
-            run.error_message = f"Direct video render failed: {exc}"
-            run_repository.update(run)
+            if str(exc) == 'RUN_EXECUTION_BUSY':
+                return  # Another invocation already owns execution for this run.
+            # Pipeline operation failures already persist their own receipt.
+            # Also expose launcher/lock failures without replacing newer edits.
+            with run_repository._write_lock:
+                latest = run_repository.get(run_id)
+                if latest and latest.review_revision == run.review_revision and latest.status == ProductionRunStatus.RENDERING:
+                    failed = latest.model_copy(deep=True)
+                    failed.status = ProductionRunStatus.RENDER_FAILED
+                    failed.error_message = 'LOCAL_RENDER_EXECUTION_FAILED: Retry the saved timeline'
+                    run_repository.update(failed)
 
-    threading.Thread(target=_do_direct_render, daemon=True).start()
-    return {'job_id': f"direct_{run.id}", 'status': 'RENDERING'}
+    context = copy_context()
+    thread = threading.Thread(target=context.run, args=(execute_local,), daemon=True)
+    try:
+        thread.start()
+    except Exception:
+        with run_repository._write_lock:
+            latest = run_repository.get(run_id)
+            if latest and latest.review_revision == run.review_revision:
+                failed = latest.model_copy(deep=True)
+                failed.status = ProductionRunStatus.RENDER_FAILED
+                failed.error_message = 'LOCAL_RENDER_START_FAILED: Retry the saved timeline'
+                run_repository.update(failed)
+        raise
+    return {'job_id': f'direct_{run_id}:review{run.review_revision}', 'status': 'RENDERING'}

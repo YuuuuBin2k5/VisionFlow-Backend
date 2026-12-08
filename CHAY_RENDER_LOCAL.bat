@@ -1,14 +1,14 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title VisionFlow Local Render Stack
+title VisionFlow Local Render Worker
 color 0A
 
 cd /d "%~dp0"
 
 echo =======================================================================
-echo   VISIONFLOW LOCAL PIPELINE + REMOTE RENDER STACK
-echo   PostgreSQL Docker local + Backend Render qua HTTPS - KHONG dung Neon
+echo   VISIONFLOW LOCAL RENDER WORKER
+echo   Render tren may nay, nhan job tu backend cloud qua HTTPS
 echo =======================================================================
 echo.
 
@@ -24,8 +24,7 @@ if not defined VISIONFLOW_API_BASE_URL (
 )
 
 echo [*] Backend: %VISIONFLOW_API_BASE_URL%
-echo [*] Pipeline worker dung PostgreSQL Docker local.
-echo [*] Final render worker claim job qua HTTPS; khong ket noi Neon.
+echo [*] Worker FFmpeg render video tren may nay.
 echo.
 
 rem Prevent a parent PowerShell 7 session from leaking an incompatible module

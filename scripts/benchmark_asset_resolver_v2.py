@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import asdict
+import hashlib
+import json
+import os
 from pathlib import Path
 import sys
 
@@ -51,6 +55,7 @@ FIXTURES = [
     ("location_establishing", "wide establishing shot of a museum archive", ["museum archive"], [], "museum"),
     ("location_establishing", "wide shot of remote geological field camp", ["geological field camp"], [], "remote landscape"),
 ]
+CHECKPOINT_SCHEMA = "asset-benchmark-checkpoint-v1"
 
 
 def intents():
@@ -61,7 +66,59 @@ def intents():
     )) for index, (category, text, subjects, actions, setting) in enumerate(FIXTURES, 1)]
 
 
-async def run(output_dir: Path) -> None:
+def checkpoint_identity(embedding, budget: ResolverBudget) -> dict:
+    fixture_payload = [
+        {"category": category, "intent": intent.model_dump(mode="json")}
+        for category, intent in intents()
+    ]
+    canonical = json.dumps(fixture_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {
+        "fixtures_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "providers": ["pexels", "pixabay"],
+        "embedding_model_id": str(getattr(embedding, "model_id", "")),
+        "embedding_model_revision": str(getattr(embedding, "model_revision", "")),
+        "preprocessing_version": str(getattr(embedding, "preprocessing_version", "")),
+        "resource_budget": asdict(budget),
+    }
+
+
+def load_checkpoint(
+    path: Path,
+    *,
+    identity: dict,
+    expected_intent_ids: list[str],
+) -> list[BenchmarkIntentResult]:
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != CHECKPOINT_SCHEMA:
+            raise ValueError("schema mismatch")
+        if payload.get("identity") != identity:
+            raise ValueError("benchmark configuration mismatch")
+        rows = [BenchmarkIntentResult.model_validate(row) for row in payload.get("completed_results", [])]
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Benchmark checkpoint is incompatible: {type(exc).__name__}") from None
+    completed_ids = [row.intent_id for row in rows]
+    if completed_ids != expected_intent_ids[: len(completed_ids)]:
+        raise RuntimeError("Benchmark checkpoint is incompatible: intent prefix mismatch")
+    if any(row.errors or row.embedding_mode != "ACTIVE" for row in rows):
+        raise RuntimeError("Benchmark checkpoint is incompatible: invalid completed result")
+    return rows
+
+
+def write_checkpoint(path: Path, *, identity: dict, rows: list[BenchmarkIntentResult]) -> None:
+    payload = {
+        "schema_version": CHECKPOINT_SCHEMA,
+        "identity": identity,
+        "completed_results": [row.model_dump(mode="json") for row in rows],
+    }
+    temporary = path.with_suffix(f"{path.suffix}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+async def run(output_dir: Path, checkpoint_path: Path | None = None) -> None:
     legacy = PexelsStockAdapter()
     try:
         embedding = OpenClipEmbeddingService()
@@ -70,19 +127,35 @@ async def run(output_dir: Path) -> None:
         embedding, fallback_reason = None, "MODEL_NOT_INSTALLED"
     except Exception:
         embedding, fallback_reason = None, "MODEL_LOAD_FAILED"
+    budget = ResolverBudget.from_env()
     resolver = FederatedStockResolver(
         [PexelsProvider(api_key=legacy.api_key), PixabayProvider()],
-        embedding_service=embedding, budget=ResolverBudget.from_env(),
+        embedding_service=embedding, budget=budget,
         embedding_fallback_reason=fallback_reason,
     )
-    rows = []
-    for category, intent in intents():
+    benchmark_cases = intents()
+    identity = checkpoint_identity(embedding, budget)
+    checkpoint_path = checkpoint_path or output_dir / ".benchmark.checkpoint.json"
+    rows = load_checkpoint(
+        checkpoint_path,
+        identity=identity,
+        expected_intent_ids=[intent.id for _, intent in benchmark_cases],
+    )
+    if not checkpoint_path.exists():
+        write_checkpoint(checkpoint_path, identity=identity, rows=[])
+    for category, intent in benchmark_cases[len(rows):]:
         errors = []
         try:
             old = await legacy.search_stock(intent.search_query_en, limit=3)
         except Exception as exc:
             old, errors = [], [f"legacy:{type(exc).__name__}"]
         new, diagnostics = await resolver.candidates_for_intent(intent)
+        retrieval_errors = errors + diagnostics["provider_errors"]
+        if retrieval_errors:
+            error_kinds = ",".join(sorted(set(retrieval_errors)))
+            raise RuntimeError(
+                f"Benchmark retrieval blocked for {intent.id}: {error_kinds}"
+            )
         legacy_candidates = [BenchmarkCandidate(
             rank=index, provider=item.provenance.get("provider", "pexels"),
             provider_asset_id=item.provenance.get("source_id", item.asset_id),
@@ -102,13 +175,14 @@ async def run(output_dir: Path) -> None:
             legacy_candidates=legacy_candidates, v2_candidates=v2_candidates,
             embedding_mode=diagnostics["visual_embedding_mode"],
             embedding_fallback_reason=diagnostics["embedding_fallback_reason"],
-            errors=errors + diagnostics["provider_errors"],
+            errors=retrieval_errors,
             performance_diagnostics={key: diagnostics[key] for key in (
                 "resolver_total_ms", "provider_search_ms", "stage_a_ms", "embedding_ms",
                 "stage_b_ms", "bytes_downloaded", "candidate_count", "frames_processed",
                 "cache_hit_rate",
             )},
         ))
+        write_checkpoint(checkpoint_path, identity=identity, rows=rows)
     embedding_mode = "ACTIVE" if rows and all(row.embedding_mode == "ACTIVE" for row in rows) else "FALLBACK_LEXICAL"
     report = BenchmarkReport(
         results=rows,
@@ -127,5 +201,6 @@ async def run(output_dir: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, default=Path("reports/asset-benchmark"))
+    parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
-    asyncio.run(run(args.output_dir))
+    asyncio.run(run(args.output_dir, args.checkpoint))

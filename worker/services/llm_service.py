@@ -1,16 +1,7 @@
-import os
 import json
 import re
 import random
-import time
-try:
-    from google import genai
-except ImportError:
-    try:
-        import google.generativeai as genai
-    except ImportError:
-        genai = None
-from worker.config import GEMINI_API_KEYS
+from worker.services.guarded_text_provider import generate_guarded_text
 
 
 # ============================================================
@@ -93,202 +84,18 @@ CONTENT_CATEGORIES_30_DAYS = [
 
 class LLMService:
     def __init__(self):
-        from worker.config import GROQ_API_KEY, OPENROUTER_API_KEY
-        self.groq_key = os.environ.get("GROQ_API_KEY", GROQ_API_KEY)
-        self.openrouter_key = os.environ.get("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
-        self.gemini_keys = self._get_gemini_keys()
-        
-        self.api_available = len(self.gemini_keys) > 0 or bool(self.groq_key) or bool(self.openrouter_key)
-        
-        if self.gemini_keys:
-            self.model = genai.Client(api_key=self.gemini_keys[0])
-            print(f"[LLMService] Gemini AI initialized successfully with {len(self.gemini_keys)} active keys from Vault & Env [OK]")
-        elif self.groq_key:
-            print("[LLMService] Groq AI initialized as primary LLM (Gemini keys unavailable) [OK]")
-        elif self.openrouter_key:
-            print("[LLMService] OpenRouter AI initialized as primary LLM (Gemini/Groq keys unavailable) [OK]")
-        else:
-            print("[LLMService] ERROR: No LLM API keys set. Production generation is blocked.")
-
-    def _get_gemini_keys(self) -> list[str]:
-        """Tự động đồng bộ và nạp tất cả các Gemini API Key từ Frontend API Vault & Environment"""
-        keys = []
-
-        # 1. Trích xuất trực tiếp từ PostgreSQL Provider Credentials Table nếu có
-        try:
-            import psycopg2, base64, hashlib
-            from cryptography.fernet import Fernet
-            db_url = os.environ.get("DATABASE_URL", "")
-            if "postgresql" in db_url:
-                conn = psycopg2.connect(db_url.replace("postgresql+psycopg://", "postgresql://"))
-                cur = conn.cursor()
-                cur.execute("SELECT secret_ciphertext FROM provider_credentials WHERE provider='gemini' AND status='active' ORDER BY priority")
-                rows = cur.fetchall()
-                conn.close()
-
-                enc_key = os.environ.get("VISIONFLOW_CREDENTIAL_ENCRYPTION_KEY", "7c82c3c7ef23758b9ea79dfa58f4a3e3c66baea5c704f47bb920b7efcfce38b4")
-                if enc_key and rows:
-                    raw = enc_key.strip().encode("utf-8")
-                    try:
-                        material = base64.urlsafe_b64decode(enc_key.strip() + "===")
-                    except Exception:
-                        material = raw
-                    fernet_key = base64.urlsafe_b64encode(hashlib.sha256(material if len(material) >= 32 else raw).digest())
-                    cipher = Fernet(fernet_key)
-                    for r in rows:
-                        try:
-                            decrypted = cipher.decrypt(r[0].encode("ascii")).decode("utf-8").strip()
-                            if decrypted and decrypted not in keys:
-                                keys.append(decrypted)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-
-        # 2. Đồng bộ qua Control Plane client nếu có
-        try:
-            from worker.services.visionflow_control_plane_client import VisionFlowControlPlaneClient
-            from worker.services.visionflow_provider_vault import hydrate_provider_environment
-            from worker.application.narration_handoff import VisionFlowWorkerSettings
-            cp_client = VisionFlowControlPlaneClient(VisionFlowWorkerSettings.from_env())
-            hydrate_provider_environment(cp_client)
-        except Exception:
-            pass
-
-        raw_keys = os.environ.get("GEMINI_API_KEYS", "")
-        if raw_keys:
-            for k in raw_keys.replace('"', '').split(","):
-                k_clean = k.strip()
-                if k_clean and k_clean not in keys:
-                    keys.append(k_clean)
-
-        single_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if single_key and single_key not in keys:
-            keys.insert(0, single_key)
-
-        from worker.config import GEMINI_API_KEYS
-        for k in GEMINI_API_KEYS:
-            if k and k not in keys:
-                keys.append(k)
-
-        return keys
+        # Long-lived services resolve the current tenant only when called.
+        # Never read a cross-organization vault or hydrate process credentials.
+        pass
 
     def _call_llm(self, prompt: str) -> str:
-        """Gọi LLM với cơ chế tự phục hồi, xoay vòng nhiều key + model Gemini và failover sang Groq / OpenRouter"""
-        errors = []
-        
-        # Tự động nạp động lại tất cả các Key mới nhất từ Vault
-        self.gemini_keys = self._get_gemini_keys()
-        self.groq_key = os.environ.get("GROQ_API_KEY", self.groq_key)
-        self.openrouter_key = os.environ.get("OPENROUTER_API_KEY", self.openrouter_key)
-        
-        # Danh sách các mô hình Gemini hỗ trợ (xoay vòng khi bị 429 quota per-model)
-        models_to_try = [
-            os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
-            "gemini-2.5-pro",
-            "gemini-2.0-flash-exp",
-        ]
-        # Xóa bớt trùng lặp nhưng giữ thứ tự
-        seen = set()
-        models_to_try = [m for m in models_to_try if not (m in seen or seen.add(m))]
-
-        # 1. Thử xoay vòng theo thứ tự Model -> Mỗi Model thử TẤT CẢ các Keys Gemini khả dụng
-        for model_name in models_to_try:
-            for idx, api_key in enumerate(self.gemini_keys):
-                try:
-                    client = genai.Client(api_key=api_key)
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                    )
-                    if response and getattr(response, "text", None):
-                        self.model = client
-                        print(f"[LLMService] Success using Gemini (Key #{idx+1} configured=True, Model {model_name}) ✅")
-                        return response.text
-                    print(f"[LLMService Warning] Response text empty from Gemini Key #{idx+1} model {model_name}")
-                except Exception as m_err:
-                    m_err_str = str(m_err)
-                    errors.append(f"Gemini (Key #{idx+1} configured=True, Model {model_name}): {m_err_str}")
-                    if "429" in m_err_str or "RESOURCE_EXHAUSTED" in m_err_str:
-                        print(f"[LLMService Warning] 429 Rate Limit on Gemini Key #{idx+1} model {model_name}. Xoay vòng sang Key #{idx+2} tiếp theo...")
-                        continue
-                    else:
-                        continue
-                
-        # 2. Thử gọi Groq
-        if self.groq_key:
-            try:
-                import requests
-                url = "https://api.groq.com/openai/v1/chat/completions"
-                headers = {
-                    "Authorization": f"Bearer {self.groq_key}",
-                    "Content-Type": "application/json"
-                }
-                body = {
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.7
-                }
-                response = requests.post(url, headers=headers, json=body, timeout=30)
-                if response.status_code == 200:
-                    res_data = response.json()
-                    content = res_data["choices"][0]["message"]["content"]
-                    if content:
-                        print("[LLMService] Failover success using Groq (Llama-3.3-70B-Versatile) ✅")
-                        return content
-                errors.append(f"Groq API error {response.status_code}: {response.text}")
-            except Exception as e:
-                errors.append(f"Groq exception: {e}")
-
-        # 3. Thử gọi OpenRouter
-        if self.openrouter_key:
-            try:
-                import requests
-                url = "https://openrouter.ai/api/v1/chat/completions"
-                headers = {
-                    "Authorization": f"Bearer {self.openrouter_key}",
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://github.com/YuuuBin2k5/YuuuBin_Agent_Bot",
-                    "X-Title": "YuuuBin Agent Bot"
-                }
-                openrouter_models = [
-                    "google/gemma-4-31b-it:free",
-                    "google/gemma-4-26b-a4b-it:free",
-                    "openai/gpt-oss-20b:free",
-                    "inclusionai/ling-3.0-tiny:free",
-                ]
-                for or_model in openrouter_models:
-                    body = {
-                        "model": or_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.7
-                    }
-                    response = requests.post(url, headers=headers, json=body, timeout=30)
-                    if response.status_code == 200:
-                        res_data = response.json()
-                        content = res_data["choices"][0]["message"]["content"]
-                        if content:
-                            print(f"[LLMService] Failover success using OpenRouter ({or_model}) ✅")
-                            return content
-                    errors.append(f"OpenRouter ({or_model}) API error {response.status_code}: {response.text}")
-            except Exception as e:
-                errors.append(f"OpenRouter exception: {e}")
-
-        raise RuntimeError("Tất cả nhà cung cấp LLM (Gemini, Groq, OpenRouter) đều thất bại. Chi tiết lỗi: " + " | ".join(errors))
+        return generate_guarded_text(prompt, 'legacy_worker_text')[0]
 
     def _call_gemini_with_fallback(self, prompt: str, fallback_func=None) -> str:
-        """Call a real LLM provider or fail the job; never manufacture production content."""
-        if not self.api_available:
-            raise RuntimeError("No LLM provider is configured for production generation.")
-        try:
-            return self._call_llm(prompt)
-        except Exception as e:
-            raise RuntimeError(f"All configured LLM providers failed: {e}") from e
+        # Preserve the legacy signature, without key/model/provider rotation.
+        return self._call_llm(prompt)
 
     def call_gemini_direct(self, prompt: str) -> str:
-        """Gọi trực tiếp các LLM theo chuỗi dự phòng và ném lỗi nếu tất cả thất bại (dùng cho dịch thuật cốt lõi)"""
-        if not self.api_available:
-            raise RuntimeError("Không có API Key nào được thiết lập hoặc cấu hình lỗi.")
         return self._call_llm(prompt)
 
 

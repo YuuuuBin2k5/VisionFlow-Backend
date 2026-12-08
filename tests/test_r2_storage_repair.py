@@ -2,6 +2,7 @@ import copy
 import hashlib
 import io
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from botocore.exceptions import ClientError
@@ -19,6 +20,19 @@ def test_reject_bucket_endpoint(suffix):
 def test_missing_credentials_fail():
     with pytest.raises(ValueError, match='OBJECT_STORE_CREDENTIALS_MISSING'):
         VisionFlowObjectStorageSettings(migration.ENDPOINT, migration.BUCKET, '', '', 'auto')
+
+
+@pytest.mark.parametrize('region', ['us-east-1', 'auto'])
+def test_worker_upload_url_signs_required_headers_with_sigv4(region):
+    from worker.services.visionflow_object_storage import S3CompatibleObjectStorage
+
+    settings = VisionFlowObjectStorageSettings('https://storage.example.invalid', 'private-fixture', 'fixture', 'fixture', region)
+    adapter = S3CompatibleObjectStorage(settings)
+    url = adapter.issue_upload_url('visionflow/production/attempts/sample.mp4',
+                                   content_type='video/mp4', checksum_sha256='a' * 64)
+    query = parse_qs(urlsplit(url).query)
+    assert query['X-Amz-Algorithm'] == ['AWS4-HMAC-SHA256']
+    assert query['X-Amz-SignedHeaders'] == ['content-type;host;x-amz-meta-sha256']
 
 
 class FakeS3:

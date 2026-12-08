@@ -4,7 +4,10 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+from contextlib import contextmanager
+
+import pytest
 
 from fastapi import status
 from fastapi.testclient import TestClient
@@ -13,12 +16,15 @@ from sqlalchemy.orm import sessionmaker
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVICE_ROOT))
+sys.path.insert(0, str(SERVICE_ROOT.parents[1] / 'tests'))
+from test_remote_render_repository import remote_pg_engine
 
 from app.main import app
 from app.core.oidc import VerifiedIdentity
 from app.routers.auth import require_identity
 from app.infrastructure.database import get_session
 from app.infrastructure.models import (
+    Base,
     Organization,
     User,
     OrganizationMembership,
@@ -42,24 +48,16 @@ class MockCreativePlanningProvider(CreativePlanningProvider):
 
 
 class CreativeSessionsApiTests(unittest.TestCase):
-    db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        os.environ["VISIONFLOW_ALLOW_INSECURE_DB"] = "true"
-        os.environ["DATABASE_URL"] = cls.db_url
-        os.environ["MIGRATION_DATABASE_URL"] = cls.db_url
-
-        cls.engine = create_engine(cls.db_url)
-        cls.Session = sessionmaker(bind=cls.engine)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.engine.dispose()
+    @pytest.fixture(autouse=True)
+    def isolated_postgres(self, remote_pg_engine):
+        # Each test owns a random schema on an explicitly selected localhost
+        # test database. No hard-coded URL, shared-table TRUNCATE or env edits.
+        self.engine = remote_pg_engine
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine)
 
     def setUp(self) -> None:
         self.session = self.Session()
-        self._clear_tables()
 
         # Setup mock provider
         self.mock_provider = MockCreativePlanningProvider()
@@ -107,6 +105,9 @@ class CreativeSessionsApiTests(unittest.TestCase):
             env_fallback_enabled=True,
             env_fallback_key="env-fallback-key-value",
         )
+        # Explicit fake credential dependency for workflow tests; runtime scoped
+        # managers no longer inherit a platform key when their vault is empty.
+        self.manager._resolve_credentials = lambda org: ('fixture', 'fake-test-only', None)
 
         # Overwrite _get_manager function mapping
         from app.routers import creative_sessions
@@ -121,22 +122,6 @@ class CreativeSessionsApiTests(unittest.TestCase):
         app.dependency_overrides.clear()
         self.session.rollback()
         self.session.close()
-
-    def _clear_tables(self) -> None:
-        self.session.execute(text("TRUNCATE TABLE creative_command_receipts CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_turns CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_proposals CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_messages CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE creative_sessions CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE provider_credentials CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE prompt_versions CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE prompt_templates CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE workflow_runs CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE video_projects CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE organization_memberships CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE users CASCADE;"))
-        self.session.execute(text("TRUNCATE TABLE organizations CASCADE;"))
-        self.session.commit()
 
     def _setup_prompt_baselines(self) -> None:
         p_template = PromptTemplate(
@@ -520,3 +505,33 @@ class CreativeSessionsApiTests(unittest.TestCase):
         )
         self.assertEqual(res_conflict.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(res_conflict.json()["type"], "CREATIVE_SESSION_ALREADY_BOUND")
+
+    def test_real_planning_adapter_budget_denial_is_durable_and_does_not_call_generation(self):
+        from google import genai
+        from app.infrastructure.adapters.gemini_adapter import GeminiCreativePlanningAdapter
+        from app.infrastructure.spend_repository import PostgresSpendRepository
+        self.manager._adapter = GeminiCreativePlanningAdapter()
+        session_id = self._create_test_session()
+        @contextmanager
+        def budget_repositories():
+            with self.Session() as db:
+                yield PostgresSpendRepository(db)
+        client = MagicMock()
+        with patch('production.gemini_budget.budget_repository', budget_repositories), patch.object(genai, 'Client', return_value=client):
+            response = self.client.post(f'/api/v1/creative-sessions/{session_id}/messages', json={
+                'organization_id': str(self.org_id), 'message': 'Offline planning',
+                'expected_session_revision': 0, 'idempotency_key': 'test-budget-denied-command'})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['type'], 'BUDGET_POLICY_REQUIRED')
+        client.models.generate_content.assert_not_called()
+        turn = self.session.scalar(select(CreativeTurn).where(CreativeTurn.session_id == session_id))
+        self.assertEqual(turn.status, 'failed')
+        self.assertEqual(turn.failure_code, 'BUDGET_POLICY_REQUIRED')
+
+    def test_organization_without_vault_credential_cannot_inherit_platform_key(self):
+        from app.application.manage_creative_session import ManageCreativeSession, ProviderUnavailable
+        manager = ManageCreativeSession(session_maker=self.Session, provider_adapter=self.mock_provider,
+            env_fallback_enabled=True, env_fallback_key='platform-test-only')
+        with self.assertRaises(ProviderUnavailable):
+            manager._resolve_credentials(self.org_id)
+        self.mock_provider.mock_generate.assert_not_called()

@@ -62,5 +62,7 @@ production/.pilot_ground_truth/
 db/*.db
 db/*.sqlite*
 .runs_storage/
+.channel_profiles/
 tests/.tmp_phase*/
+reports/asset-phase19/
 

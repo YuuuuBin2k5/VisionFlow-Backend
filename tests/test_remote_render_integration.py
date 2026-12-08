@@ -5,8 +5,10 @@ All persistent test state is confined to pytest temp dirs and a random PG schema
 """
 from __future__ import annotations
 
+import base64
 import json
 import importlib
+import os
 import socket
 import subprocess
 import threading
@@ -14,10 +16,12 @@ import time
 import uuid
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -30,7 +34,7 @@ from app.infrastructure.database import get_session
 from app.infrastructure.models import RenderJob
 from app.routers import render_workers
 from app.routers.auth import require_identity
-from production.artifact_storage import get_artifact_storage
+from production.artifact_storage import ArtifactStorage, get_artifact_storage
 from production.canonical_renderer import CanonicalFFmpegRenderer
 from production.contracts import AutoVideoRequest, EditorPlan, ProductionRun, ScenePlan, ShotPlan, AudioTrackPlan, AudioClipPlan
 from production.remote_manifest import PortableRenderManifest, sha256_file
@@ -124,6 +128,12 @@ def serve(app):
 
 @pytest.fixture
 def http_runtime(remote_pg_engine, tmp_path, monkeypatch):
+    with _http_runtime(remote_pg_engine, tmp_path, monkeypatch, HttpObjectStorage()) as runtime:
+        yield runtime
+
+
+@contextmanager
+def _http_runtime(remote_pg_engine, tmp_path, monkeypatch, storage):
     runs = importlib.import_module("production.repositories.run_repository")
     import app.infrastructure.database as database
     monkeypatch.setattr(runs, "STORAGE_DIR", tmp_path / "runs")
@@ -136,8 +146,8 @@ def http_runtime(remote_pg_engine, tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(render_workers.router, prefix="/api/v1")
     app.middleware("http")(worker_scope_middleware)
-    storage = HttpObjectStorage()
-    storage.mount(app)
+    if isinstance(storage, HttpObjectStorage):
+        storage.mount(app)
     def sessions():
         with Session(remote_pg_engine) as session:
             yield session
@@ -147,18 +157,61 @@ def http_runtime(remote_pg_engine, tmp_path, monkeypatch):
     @app.post("/api/v1/production/review")
     def protected_general_route():
         return {"not_called_with_worker_token": True}
-    from production.production_controller import _handle_get_run, _handle_get_video
+    from production.production_controller import _handle_get_run, _handle_get_video, _handle_playback, _handle_technical_recheck
     app.add_api_route("/api/v1/production/runs/{run_id}", _handle_get_run, methods=["GET"])
     app.add_api_route("/api/v1/production/runs/{run_id}/video", _handle_get_video, methods=["GET"])
+    app.add_api_route("/api/v1/production/runs/{run_id}/playback", _handle_playback, methods=["GET"])
+    app.add_api_route("/api/v1/production/runs/{run_id}/technical-recheck", _handle_technical_recheck, methods=["POST"])
     import production.artifact_storage as artifacts
     monkeypatch.setattr(artifacts, "get_artifact_storage", lambda: storage)
     monkeypatch.setattr('production.remote_render.get_artifact_storage', lambda: storage)
     with serve(app) as base:
-        storage.base = base
+        if isinstance(storage, HttpObjectStorage):
+            storage.base = base
         yield SimpleNamespace(base=base, app=app, storage=storage, engine=remote_pg_engine, tmp=tmp_path)
 
 
-def make_run(runtime):
+@pytest.fixture
+def s3_runtime(remote_pg_engine, tmp_path, monkeypatch):
+    import boto3
+    from botocore.config import Config
+    from worker.services.visionflow_object_storage import S3CompatibleObjectStorage, VisionFlowObjectStorageSettings
+
+    origin = os.getenv("VISIONFLOW_TEST_S3_ORIGIN")
+    if not origin:
+        pytest.skip("Select a disposable loopback S3 test server explicitly")
+    parsed = urlsplit(origin)
+    if not parsed.port or origin != f"http://127.0.0.1:{parsed.port}":
+        pytest.fail("Expected only an explicit loopback S3 origin")
+    bucket = f"vf-integration-{uuid.uuid4().hex}"
+    credentials = {"aws_access_key_id": "rustfsadmin", "aws_secret_access_key": "rustfsadmin"}
+    with closing(boto3.client("s3", endpoint_url=origin, region_name="us-east-1", **credentials,
+                              config=Config(signature_version="s3v4", proxies={}, s3={"addressing_style": "path"}))) as client:
+        # Inject local HTTP transport only after validating the production settings contract.
+        settings = VisionFlowObjectStorageSettings(origin.replace("http://", "https://", 1), bucket,
+                                                   credentials["aws_access_key_id"], credentials["aws_secret_access_key"],
+                                                   "us-east-1")
+        adapter = S3CompatibleObjectStorage(settings)
+        adapter._client.close()
+        adapter._client = client
+        client.create_bucket(Bucket=bucket)
+        try:
+            with _http_runtime(remote_pg_engine, tmp_path, monkeypatch, ArtifactStorage(adapter)) as runtime:
+                yield runtime
+        finally:
+            _delete_fixture_bucket(client, bucket)
+
+
+def _delete_fixture_bucket(client, bucket):
+    prefix = "vf-integration-"
+    assert bucket == prefix + uuid.UUID(hex=bucket.removeprefix(prefix)).hex
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+        for item in page.get("Contents", []):
+            client.delete_object(Bucket=bucket, Key=item["Key"])
+    client.delete_bucket(Bucket=bucket)
+
+
+def make_run(runtime, *, editorial=False):
     renderer = CanonicalFFmpegRenderer()
     video = runtime.tmp / "source.mp4"
     voice = runtime.tmp / "voice.wav"
@@ -175,6 +228,8 @@ def make_run(runtime):
                       scenes=[scene], duration_seconds=2, total_duration_sec=2,
                       audio_track=AudioTrackPlan(clips=[AudioClipPlan(clip_id="voice_1", file_path=str(voice), duration_sec=2)]))
     run = ProductionRun(id=run_id, request=AutoVideoRequest(request_id=run_id, instruction="Test"), editor_plan=plan)
+    if editorial:
+        run.request.overrides["editorial_schedule"] = True
     spec = render_handoff.build_spec(plan, run_id, strict_inputs=True)
     spec.width, spec.height = 360, 640
     with Session(runtime.engine) as session:
@@ -191,6 +246,158 @@ def config(runtime, worker="desktop-a", token=TOKEN_A):
 
 def headers(worker="desktop-a", token=TOKEN_A):
     return {"Authorization": f"Bearer {token}", "X-VisionFlow-Worker-ID": worker}
+
+
+def test_s3_presigned_roundtrip_from_windows_worker_to_playback(s3_runtime, monkeypatch):
+    from worker.remote_render_worker import WorkerError
+
+    runtime = s3_runtime
+    run, job_id, video, voice = make_run(runtime)
+    video.unlink()
+    voice.unlink()
+    worker = RemoteRenderWorker(config(runtime))
+    upload = worker.client.upload
+
+    def lose_upload_response(authorization, output):
+        upload(authorization, output)
+        raise WorkerError("UPLOAD_FAILED")
+
+    monkeypatch.setattr(worker.client, "upload", lose_upload_response)
+    try:
+        with pytest.raises(WorkerError, match="UPLOAD_FAILED"):
+            worker.run_once()
+    finally:
+        worker.shutdown()
+    state_path = worker.config.work_dir / "jobs" / str(job_id) / "state.json"
+    assert json.loads(state_path.read_text())["phase"] == "UPLOAD_PENDING"
+
+    worker = RemoteRenderWorker(config(runtime))
+    monkeypatch.setattr(worker, "_render", lambda _: pytest.fail("Existing MP4 must be reused"))
+    monkeypatch.setattr(worker.client, "upload", lambda *_: pytest.fail("Stored MP4 must not be uploaded again"))
+    try:
+        assert worker.run_once()
+    finally:
+        worker.shutdown()
+    with Session(runtime.engine) as session:
+        job = session.get(RenderJob, job_id)
+        assert (job.status, job.attempt) == ("COMPLETED", 1), job.error_code
+        restored = load_remote_run(run.id, session)
+        artifact = restored.render_artifact
+        assert artifact.storage_ref == job.output_artifact_ref
+        assert runtime.storage.metadata(artifact.storage_ref)["Metadata"]["sha256"] == artifact.checksum_sha256
+    endpoint = runtime.base + f"/api/v1/production/runs/{run.id}/video"
+    preview = requests.get(endpoint, headers={"Range": "bytes=0-31"}, timeout=10)
+    assert preview.status_code == 206 and len(preview.content) == 32
+    full = requests.get(endpoint, timeout=10)
+    assert full.status_code == 200
+    assert full.content[:32] == preview.content
+    accepted = runtime.tmp / "s3-playback.mp4"
+    accepted.write_bytes(full.content)
+    assert sha256_file(accepted) == artifact.checksum_sha256
+    probe = CanonicalFFmpegRenderer().probe(accepted)
+    assert probe.has_audio and probe.has_video
+    if os.getenv("VISIONFLOW_RUN_S3_BROWSER") == "1":
+        _exercise_browser_playback(runtime, run.id, artifact.checksum_sha256)
+    _restore_verified_s3_export(runtime, run.id, artifact, endpoint, accepted)
+
+
+def _restore_verified_s3_export(runtime, run_id, artifact, endpoint, backup_path):
+    """Read the same database receipt while pointing at a fresh fixture bucket."""
+    adapter = runtime.storage.adapter
+    source_settings = adapter._settings
+    client = adapter._client
+    bucket = f"vf-integration-{uuid.uuid4().hex}"
+    client.create_bucket(Bucket=bucket)
+    try:
+        adapter._settings = replace(source_settings, bucket=bucket)
+        playback_endpoint = endpoint.removesuffix("/video") + "/playback"
+        assert requests.get(playback_endpoint, timeout=10).status_code == 503
+
+        # Bytes alone are insufficient: restore the object with its checksum metadata.
+        client.upload_file(str(backup_path), bucket, artifact.storage_ref, ExtraArgs={"ContentType": "video/mp4"})
+        assert requests.get(playback_endpoint, timeout=10).status_code == 503
+        receipt = runtime.storage.put_file(artifact.storage_ref, backup_path, "video/mp4")
+        assert receipt["checksum_sha256"] == artifact.checksum_sha256
+        playback = requests.get(playback_endpoint, timeout=10)
+        assert playback.status_code == 200
+        assert f"/{bucket}/" in urlsplit(playback.json()["playback_url"]).path
+        response = requests.get(endpoint, timeout=10)
+        assert response.status_code == 200 and response.content == backup_path.read_bytes()
+        reloaded = requests.get(runtime.base + f"/api/v1/production/runs/{run_id}", timeout=10).json()
+        assert reloaded["render_artifact"]["checksum_sha256"] == artifact.checksum_sha256
+    finally:
+        adapter._settings = source_settings
+        _delete_fixture_bucket(client, bucket)
+
+
+def _exercise_browser_playback(runtime, run_id, checksum):
+    from fastapi.responses import FileResponse, HTMLResponse
+    from playwright.sync_api import expect, sync_playwright
+
+    frontend = Path(__file__).resolve().parents[2] / "VisionFlow_Client"
+    bundle = runtime.tmp / "playback-browser.js"
+    entry = """
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { FinalPlayback } from './src/features/auto-production/components/ReviewMedia';
+const { runId, checksum } = document.getElementById('root').dataset;
+createRoot(document.getElementById('root')).render(<FinalPlayback runId={runId} artifactKey={checksum}
+  hasArtifact status="NEEDS_REVIEW" />);
+"""
+    env_define = json.dumps({"VITE_VISIONFLOW_API_URL": runtime.base + "/api/v1"})
+    build = subprocess.run(["node", str(frontend / "node_modules/esbuild/bin/esbuild"),
+                            "--loader=tsx", "--bundle", "--format=iife", "--jsx=automatic",
+                            "--define:import.meta.env=" + env_define, "--outfile=" + str(bundle)],
+                           cwd=frontend, input=entry, text=True, capture_output=True, timeout=40)
+    assert build.returncode == 0, build.stderr
+
+    @runtime.app.get("/fixture-browser")
+    def browser_page():
+        return HTMLResponse(f'<meta charset="utf-8"><div id="root" data-run-id="{run_id}" '
+                            f'data-checksum="{checksum}"></div><script src="/fixture-browser.js"></script>')
+
+    @runtime.app.get("/fixture-browser.js")
+    def browser_script():
+        return FileResponse(bundle, media_type="application/javascript")
+
+    storage_origin = os.environ["VISIONFLOW_TEST_S3_ORIGIN"]
+    with sync_playwright() as playwright:
+        executable = os.getenv("VISIONFLOW_TEST_BROWSER_EXECUTABLE")
+        with closing(playwright.chromium.launch(executable_path=executable)) as browser:
+            page = browser.new_page()
+            claims = base64.urlsafe_b64encode(json.dumps({"org_id": str(uuid.uuid4()), "sub": "browser-fixture",
+                                                         "exp": int(time.time()) + 300}).encode()).decode().rstrip("=")
+            page.add_init_script(f"localStorage.setItem('agentbot.access_token', 'fixture.{claims}.offline-only');")
+            storage_responses = []
+            storage_requests = []
+
+            def allow_fixture_requests(route):
+                url = route.request.url
+                if url.startswith(storage_origin + "/"):
+                    storage_requests.append(route.request.all_headers())
+                if url.startswith((runtime.base + "/", storage_origin + "/")):
+                    route.continue_()
+                else:
+                    route.abort()
+
+            page.route("**/*", allow_fixture_requests)
+            page.on("response", lambda response: storage_responses.append(response.status)
+                    if response.url.startswith(storage_origin + "/") else None)
+            page.goto(runtime.base + "/fixture-browser")
+            video = page.locator("video")
+            expect(video).to_be_visible(timeout=15_000)
+            page.wait_for_function("document.querySelector('video')?.readyState >= 2")
+            assert video.evaluate("video => [video.videoWidth, video.videoHeight]") == [360, 640]
+            video.evaluate("async video => { video.muted = true; await video.play(); }")
+            page.wait_for_function("document.querySelector('video').currentTime > 0.15")
+            video.evaluate("video => { video.pause(); video.currentTime = video.duration * 0.75; }")
+            page.wait_for_function("""() => {
+                const video = document.querySelector('video');
+                return !video.seeking && !video.error && video.currentTime >= video.duration * 0.7;
+            }""")
+            assert 206 in storage_responses
+            assert storage_requests and all("authorization" not in headers and "x-organization-id" not in headers
+                                            for headers in storage_requests)
 
 
 def test_real_ffmpeg_vertical_slice_and_completion_replay(http_runtime, monkeypatch):
@@ -210,21 +417,44 @@ def test_real_ffmpeg_vertical_slice_and_completion_replay(http_runtime, monkeypa
     from production.quality_orchestrator import quality_orchestrator
     actual_qc = quality_orchestrator.run_post_render_qc
     qc_calls = []
+    qc_started = threading.Event()
+    qc_continue = threading.Event()
+    heartbeat_during_qc = threading.Event()
+    original_heartbeat = worker.client.heartbeat
+
+    def observe_heartbeat(job=None):
+        verifying = job and qc_started.is_set() and not qc_continue.is_set()
+        result = original_heartbeat(job)
+        if verifying and result.get("status") == "ONLINE":
+            heartbeat_during_qc.set()
+        return result
+
+    monkeypatch.setattr(worker.client, "heartbeat", observe_heartbeat)
+
     def counted_qc(*args, **kwargs):
         qc_calls.append(1)
+        qc_started.set()
+        assert qc_continue.wait(timeout=15)
         return actual_qc(*args, **kwargs)
     monkeypatch.setattr(quality_orchestrator, "run_post_render_qc", counted_qc)
     completion_payloads = []
     original = worker.client.complete_job
     def capture(job, payload):
         completion_payloads.append((dict(job), dict(payload)))
-        # Two independent HTTP requests race on the actual PostgreSQL row lock.
         another = WorkerHttpClient(config(runtime))
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             one = pool.submit(original, job, payload)
-            two = pool.submit(another.complete_job, job, payload)
-            result = one.result()
-            assert result == two.result()
+            assert qc_started.wait(timeout=15)
+            try:
+                assert heartbeat_during_qc.wait(timeout=5)
+                url = runtime.base + "/api/v1/render-workers"
+                duplicate = requests.post(url + f"/jobs/{job['job_id']}/complete", headers=headers(),
+                                          json={"attempt": job["attempt"], **payload}, timeout=3)
+                assert duplicate.status_code == 503 and duplicate.headers["Retry-After"] == "2"
+            finally:
+                qc_continue.set()
+            result = one.result(timeout=15)
+            assert result == another.complete_job(job, payload)
             return result
     worker.client.complete_job = capture
     try:
@@ -236,7 +466,9 @@ def test_real_ffmpeg_vertical_slice_and_completion_replay(http_runtime, monkeypa
         job = session.get(RenderJob, job_id)
         assert job.status == "COMPLETED", job.error_code
         restored = load_remote_run(run.id, session)
-        assert restored.status.value == "HUMAN_REVIEW_PENDING", restored.quality_report
+        assert restored.status.value == "NEEDS_REVIEW", restored.quality_report
+        assert restored.quality_report.score is None
+        assert {'visual', 'content', 'rights', 'story'}.issubset(restored.quality_report.details['incomplete_axes'])
         assert restored.quality_report.blocker_count == 0
         assert "technical" in restored.quality_report.evaluated_axes
         assert restored.render_artifact.internal_file_path is None
@@ -259,7 +491,7 @@ def test_real_ffmpeg_vertical_slice_and_completion_replay(http_runtime, monkeypa
     for local in runs.STORAGE_DIR.glob("*.json"):
         local.unlink()
     response = requests.get(runtime.base + f"/api/v1/production/runs/{run.id}")
-    assert response.json()["status"] == "HUMAN_REVIEW_PENDING"
+    assert response.json()["status"] == "NEEDS_REVIEW"
     output = requests.get(runtime.base + f"/api/v1/production/runs/{run.id}/video", allow_redirects=True)
     assert output.status_code == 200 and len(output.content) > 16384
     final = runtime.tmp / "verified-final.mp4"
@@ -271,6 +503,155 @@ def test_real_ffmpeg_vertical_slice_and_completion_replay(http_runtime, monkeypa
     runtime.storage.objects[payload["storage_ref"]] = (b"late overwrite", {"sha256": payload["checksum_sha256"]})
     safe_output = requests.get(runtime.base + f"/api/v1/production/runs/{run.id}/video")
     assert safe_output.content == output.content
+    playback_endpoint = runtime.base + f"/api/v1/production/runs/{run.id}/playback"
+    assert requests.get(playback_endpoint).status_code == 200
+    storage_ref = restored.render_artifact.storage_ref
+    accepted, metadata = runtime.storage.objects[storage_ref]
+    runtime.storage.objects[storage_ref] = (accepted, {**metadata, "sha256": "f" * 64})
+    assert requests.get(playback_endpoint).status_code == 503
+    assert requests.get(playback_endpoint.removesuffix("/playback") + "/video").status_code == 503
+
+
+@pytest.mark.parametrize("revise_during_review", [False, True])
+def test_narration_after_render_commit_and_expired_lease(http_runtime, monkeypatch, revise_during_review):
+    from app.application import render_narration
+
+    runtime = http_runtime
+    monkeypatch.setenv("VISIONFLOW_LOCAL_NARRATION_MODEL", str(runtime.tmp / "model"))
+    run, job_id, _, _ = make_run(runtime, editorial=True)
+    worker = RemoteRenderWorker(config(runtime))
+    try:
+        assert worker.run_once()
+    finally:
+        worker.shutdown()
+
+    with Session(runtime.engine) as db:
+        job = db.get(RenderJob, job_id)
+        assert job.status == "COMPLETED"
+        pending = job.render_spec_json["narration_review_work"]
+        assert pending["state"] == "pending"
+        response = requests.get(runtime.base + f"/api/v1/production/runs/{run.id}")
+        assert response.status_code == 200
+        assert response.json()["quality_report"]["details"]["narration_alignment"] == {"status": "PENDING"}
+        job.render_spec_json = {**job.render_spec_json, "narration_review_work": {
+            **pending, "state": "running", "token": "stopped-worker",
+            "lease_until": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        }}
+        db.commit()
+
+    sessions = lambda: Session(runtime.engine)
+    storage = lambda: runtime.storage
+    calls = []
+    def recognize(path, snapshot, artifact, observations):
+        assert sha256_file(path) == artifact.checksum_sha256 == observations["artifact_sha256"]
+        assert not render_narration.process_one_render_narration(sessions, storage)
+        with sessions() as db:
+            job = db.get(RenderJob, job_id, with_for_update={"nowait": True})
+            assert job.render_spec_json["narration_review_work"]["token"] != "stopped-worker"
+            projected = load_remote_run(run.id, db, include_pending_narration=True)
+            assert projected.quality_report.details["narration_alignment"] == {"status": "PENDING"}
+            if revise_during_review:
+                data = job.render_spec_json
+                current = ProductionRun.model_validate(data["run_snapshot"])
+                current.review_revision += 1
+                job.render_spec_json = {**data, "run_snapshot": current.model_dump(mode="json")}
+                db.commit()
+                projected = load_remote_run(run.id, db, include_pending_narration=True)
+                assert "narration_alignment" not in projected.quality_report.details
+        calls.append(snapshot.review_revision)
+        return {"status": "ADVISORY", "artifact_sha256": artifact.checksum_sha256}
+
+    monkeypatch.setattr(render_narration, "inspect_narration", recognize)
+    assert render_narration.process_one_render_narration(sessions, storage)
+    assert len(calls) == 1
+    with sessions() as db:
+        restored = load_remote_run(run.id, db)
+        finding = restored.quality_report.details.get("narration_alignment")
+        assert finding is None if revise_during_review else finding["status"] == "ADVISORY"
+        assert db.get(RenderJob, job_id).render_spec_json["narration_review_work"] == {"state": "done"}
+    assert not render_narration.process_one_render_narration(sessions, storage)
+
+
+def test_technical_recheck_uses_the_accepted_mp4_and_replays_committed_result(http_runtime, monkeypatch):
+    from app.application import technical_recheck
+    from production.quality.technical_qc import technical_qc
+
+    runtime = http_runtime
+    monkeypatch.setattr(technical_recheck, "get_artifact_storage", lambda: runtime.storage)
+    run, job_id, _, _ = make_run(runtime)
+    with monkeypatch.context() as failed_check:
+        failed_check.setattr(technical_qc, "_inspect_audio", lambda _: None)
+        worker = RemoteRenderWorker(config(runtime))
+        try:
+            assert worker.run_once()
+        finally:
+            worker.shutdown()
+    base = runtime.base + f"/api/v1/production/runs/{run.id}"
+    before = requests.get(base).json()
+    assert before["quality_report"]["axes"]["technical"]["status"] == "NOT_EVALUATED"
+    checksum = before["render_artifact"]["checksum_sha256"]
+    body = {"expected_revision": before["review_revision"], "expected_quality_report_id": before["quality_report"]["report_id"],
+            "expected_artifact_sha256": checksum}
+    with Session(runtime.engine) as db:
+        storage_ref = db.get(RenderJob, job_id).output_artifact_ref
+    accepted = runtime.storage.objects[storage_ref]
+    runtime.storage.objects[storage_ref] = (b"x" * len(accepted[0]), accepted[1])
+    assert requests.post(base + "/technical-recheck", json=body).status_code == 409
+    assert requests.get(base).json()["quality_report"]["report_id"] == body["expected_quality_report_id"]
+    runtime.storage.objects[storage_ref] = accepted
+    real_download = runtime.storage.download_to
+    measure_calls = []
+
+    def download_while_checking_ownership(ref, path):
+        # The second HTTP request uses another connection. It must not start I/O.
+        measure_calls.append(ref)
+        busy = requests.post(base + "/technical-recheck", json=body, timeout=10)
+        assert busy.status_code == 409 and busy.json()["detail"] == "TECHNICAL_RECHECK_BUSY"
+        with Session(runtime.engine) as db:
+            assert db.get(RenderJob, job_id, with_for_update={"nowait": True}) is not None
+        real_download(ref, path)
+
+    monkeypatch.setattr(runtime.storage, "download_to", download_while_checking_ownership)
+    response = requests.post(base + "/technical-recheck", json=body)
+    assert response.status_code == 200, response.text
+    after = response.json()
+    assert after["render_artifact"]["checksum_sha256"] == checksum
+    assert after["quality_report"]["report_id"] != body["expected_quality_report_id"]
+    assert after["quality_report"]["axes"]["technical"]["status"] == "WARN"  # 360x640 fixture
+    assert after["quality_report"]["axes"]["story"] == before["quality_report"]["axes"]["story"]
+    assert after["human_review"] is None and runtime.storage.puts == 1
+    replay = requests.post(base + "/technical-recheck", json=body)
+    assert replay.status_code == 200 and replay.json()["quality_report"] == after["quality_report"]
+    assert measure_calls == [storage_ref]
+    stale = requests.post(base + "/technical-recheck", json={**body, "expected_revision": body["expected_revision"] + 1})
+    assert stale.status_code == 409 and stale.json()["detail"] == "STALE_TECHNICAL_RECHECK"
+
+
+def test_operator_worker_status_requires_membership_and_only_returns_availability(http_runtime, monkeypatch):
+    from app.domain.authorization import OrganizationRole
+
+    runtime = http_runtime
+    org = uuid.uuid4()
+    runtime.app.dependency_overrides[require_identity] = lambda: SimpleNamespace(subject="operator-test", email=None)
+    monkeypatch.setattr(render_workers, "SqlAlchemyOrganizationMembershipRepository", lambda _: SimpleNamespace(
+        find_role=lambda subject, organization_id: OrganizationRole.PRODUCER
+        if subject == "operator-test" and organization_id == org else None,
+    ))
+    workers = [RemoteRenderWorker(config(runtime)), RemoteRenderWorker(config(runtime, "desktop-b", TOKEN_B))]
+    try:
+        for worker in workers:
+            worker.client.register(ffmpeg_version="verified-test")
+        endpoint = runtime.base + "/api/v1/render-workers/status"
+        assert requests.get(endpoint, timeout=10).status_code == 422
+        assert requests.get(endpoint, headers={"X-Organization-ID": str(uuid.uuid4())}, timeout=10).status_code == 403
+        response = requests.get(endpoint, headers={"X-Organization-ID": str(org)}, timeout=10)
+        assert response.status_code == 200
+        assert response.json() == {"configured": True, "online_count": 2}
+        monkeypatch.setenv("VISIONFLOW_RENDER_JOB_BACKEND", "memory")
+        assert requests.get(endpoint, headers={"X-Organization-ID": str(org)}, timeout=10).status_code == 503
+    finally:
+        for worker in workers:
+            worker.shutdown()
 
 
 def test_worker_http_auth_ownership_upload_guards_and_failure(http_runtime):
@@ -285,9 +666,6 @@ def test_worker_http_auth_ownership_upload_guards_and_failure(http_runtime):
     for client in (a, b):
         client.register(ffmpeg_version="verified-test")
         client.heartbeat()
-    status = requests.get(path + "/status").json()
-    assert status["configured"] and len(status["workers"]) == 2
-    assert TOKEN_A not in json.dumps(status)
     job = a.claim_job()
     assert job["job_id"] == str(job_id) and b.claim_job() is None
     lookup = a.job_status(job)
@@ -319,6 +697,44 @@ def test_worker_http_auth_ownership_upload_guards_and_failure(http_runtime):
     assert requests.get(path + f"/jobs/{job_id}/manifest?attempt=1", headers=headers()).status_code == 409
 
 
+@pytest.mark.parametrize("invalidate_attempt", ["cancel", "expire"])
+def test_completion_rechecks_attempt_after_downloading_output(http_runtime, monkeypatch, invalidate_attempt):
+    from production.orchestrator import orchestrator
+    from worker.control_plane_retry import ControlPlaneError
+
+    runtime = http_runtime
+    run, job_id, _, _ = make_run(runtime)
+    worker = RemoteRenderWorker(config(runtime))
+    download = runtime.storage.download_to
+
+    def invalidate_while_downloading(ref, path):
+        download(ref, path)
+        if invalidate_attempt == "cancel":
+            assert asyncio.run(orchestrator.cancel_run(run.id))
+        else:
+            with Session(runtime.engine) as session:
+                job = session.get(RenderJob, job_id, with_for_update={"nowait": True})
+                job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                session.commit()
+
+    monkeypatch.setattr(runtime.storage, "download_to", invalidate_while_downloading)
+    try:
+        with pytest.raises(ControlPlaneError) as rejected:
+            worker.run_once()
+        assert rejected.value.status == 409
+    finally:
+        worker.shutdown()
+    with Session(runtime.engine) as session:
+        job = session.get(RenderJob, job_id)
+        assert job.status == ("FAILED" if invalidate_attempt == "cancel" else "UPLOADING")
+        if invalidate_attempt == "cancel":
+            assert job.error_code == "RUN_CANCELLED"
+            assert load_remote_run(run.id, session).status.value == "CANCELLED"
+        assert job.output_artifact_ref is None
+        assert "completion" not in job.render_spec_json
+        assert load_remote_run(run.id, session).render_artifact is None
+
+
 def test_real_uploaded_completion_ack_loss_restart_reconciles(http_runtime, monkeypatch):
     from worker.control_plane_retry import ControlPlaneError
     runtime = http_runtime
@@ -346,6 +762,80 @@ def test_real_uploaded_completion_ack_loss_restart_reconciles(http_runtime, monk
             assert session.get(RenderJob, job_id).attempt == 1
     finally:
         restarted.shutdown()
+
+
+@pytest.mark.parametrize("stored_output", ["valid", "corrupt", "persistently_corrupt"])
+def test_uploaded_bytes_are_recovered_after_worker_loses_storage_response(http_runtime, monkeypatch, stored_output):
+    from worker.control_plane_retry import ControlPlaneError, RetryPolicy
+    from worker.remote_render_worker import WorkerError
+
+    runtime = http_runtime
+    _, job_id, _, _ = make_run(runtime)
+    worker = RemoteRenderWorker(config(runtime))
+    upload = worker.client.upload
+
+    def lost_response(authorization, output):
+        upload(authorization, output)
+        raise WorkerError("UPLOAD_FAILED")
+
+    monkeypatch.setattr(worker.client, "upload", lost_response)
+    try:
+        with pytest.raises(WorkerError, match="UPLOAD_FAILED"):
+            worker.run_once()
+    finally:
+        worker.shutdown()
+    state_path = worker.config.work_dir / "jobs" / str(job_id) / "state.json"
+    state = json.loads(state_path.read_text())
+    assert state["phase"] == "UPLOAD_PENDING"
+    ref = state["completion"]["storage_ref"]
+    data, metadata = runtime.storage.objects[ref]
+    damaged = bytes([data[0] ^ 1]) + data[1:]
+    if stored_output != "valid":
+        runtime.storage.objects[ref] = (damaged, metadata)
+    restarted = RemoteRenderWorker(config(runtime))
+    now = [0.0]
+    restarted.client.policy = RetryPolicy(clock=lambda: now[0], jitter=lambda: 0)
+    monkeypatch.setattr(restarted, "_render", lambda _: pytest.fail("No duplicate render"))
+    try:
+        if stored_output == "valid":
+            monkeypatch.setattr(restarted.client, "upload", lambda *_: pytest.fail("No duplicate upload"))
+        else:
+            with pytest.raises(WorkerError, match="UPLOAD_RETRY_REQUIRED"):
+                restarted.run_once()
+            checkpoint = json.loads(state_path.read_text())
+            assert checkpoint["phase"] == "UPLOAD_PENDING"
+            assert checkpoint["replace_rejected_upload"] is True
+            assert checkpoint["upload_complete"] is False
+            assert runtime.storage.puts == 1
+            now[0] += restarted.client.policy.remaining()
+        if stored_output == "persistently_corrupt":
+            retry_upload = restarted.client.upload
+
+            def corrupt_replacement(authorization, output):
+                retry_upload(authorization, output)
+                runtime.storage.objects[ref] = (damaged, metadata)
+
+            monkeypatch.setattr(restarted.client, "upload", corrupt_replacement)
+            with pytest.raises(ControlPlaneError) as rejected:
+                restarted.run_once()
+            assert rejected.value.detail_code == "OUTPUT_CHECKSUM_MISMATCH"
+            assert runtime.storage.puts == 2
+            assert json.loads(state_path.read_text())["phase"] == "RECONCILIATION_REQUIRED"
+            with pytest.raises(WorkerError, match="LOCAL_STATE_REQUIRES_REVIEW"):
+                restarted.run_once()
+            assert runtime.storage.puts == 2
+            with Session(runtime.engine) as session:
+                job = session.get(RenderJob, job_id)
+                assert job.status != "COMPLETED" and job.attempt == 1
+            return
+        assert restarted.run_once()
+    finally:
+        restarted.shutdown()
+    assert runtime.storage.puts == (1 if stored_output == "valid" else 2)
+    assert json.loads(state_path.read_text())["phase"] == "COMPLETED"
+    with Session(runtime.engine) as session:
+        job = session.get(RenderJob, job_id)
+        assert (job.status, job.attempt) == ("COMPLETED", 1)
 
 
 def test_real_render_survives_virtual_60_second_control_plane_outage(http_runtime, monkeypatch):

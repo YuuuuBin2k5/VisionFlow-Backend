@@ -7,6 +7,9 @@ Synchronized with CreativeAgentCenter.tsx channel registry.
 from __future__ import annotations
 
 import json
+import os
+import re
+from production.tenant_scope import current_scope
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -109,16 +112,40 @@ class ChannelProfileRegistry:
     def __init__(self):
         self._profiles: Dict[str, ChannelProfile] = {p.id: p for p in BUILTIN_CHANNEL_PROFILES}
 
+    def _tenant_path(self, profile_id):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", profile_id):
+            raise ValueError("Invalid channel profile ID")
+        root = Path(os.getenv("VISIONFLOW_CHANNEL_PROFILES_DIR", ".channel_profiles")).resolve()
+        return root / current_scope().organization_id / f"{profile_id}.json"
+
     def get_profile(self, profile_id: Optional[str]) -> ChannelProfile:
-        if profile_id and profile_id in self._profiles:
-            return self._profiles[profile_id]
-        return self._profiles["goc_chiem_nghiem_yuubin"]
+        selected = profile_id or "goc_chiem_nghiem_yuubin"
+        if current_scope():
+            path = self._tenant_path(selected)
+            if path.is_file():
+                return ChannelProfile.model_validate_json(path.read_text(encoding="utf-8"))
+            baseline = self._profiles.get(selected, self._profiles["goc_chiem_nghiem_yuubin"])
+            return baseline.model_copy(deep=True)
+        return self._profiles.get(selected, self._profiles["goc_chiem_nghiem_yuubin"])
 
     def list_profiles(self) -> List[ChannelProfile]:
+        if current_scope():
+            result = {key: self.get_profile(key) for key in self._profiles}
+            for path in self._tenant_path("placeholder").parent.glob("*.json"):
+                item = ChannelProfile.model_validate_json(path.read_text(encoding="utf-8"))
+                result[item.id] = item
+            return list(result.values())
         return list(self._profiles.values())
 
     def register_profile(self, profile: ChannelProfile) -> None:
-        self._profiles[profile.id] = profile
+        if current_scope():
+            path = self._tenant_path(profile.id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+            os.replace(temporary, path)
+        else:
+            self._profiles[profile.id] = profile
 
 
 channel_profile_registry = ChannelProfileRegistry()

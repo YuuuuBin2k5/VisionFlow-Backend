@@ -44,6 +44,7 @@ from production.contracts import (
     ProductionRun,
     ProductionRunStatus,
     PublicationStatus,
+    QualityAxisReport,
     QualityReport,
     QualityStatus,
     RenderArtifact,
@@ -92,6 +93,18 @@ from production.telemetry import (
     latency_tracker,
 )
 
+
+
+def attach_review_evidence(run):
+    import hashlib
+    if not run.render_artifact:
+        run.render_artifact = RenderArtifact(run_id=run.id, output_path_ref="fixture.mp4", duration_seconds=5)
+    run.render_artifact.checksum_sha256 = hashlib.sha256(b"review unit fixture").hexdigest()
+    if run.render_artifact.internal_file_path:
+        run.render_artifact.checksum_sha256 = hashlib.sha256(Path(run.render_artifact.internal_file_path).read_bytes()).hexdigest()
+    run.quality_report = QualityReport(report_id=f"qc_{run.id}", run_id=run.id, stage_name="final_qc",
+        overall_status=QualityStatus.PASS, axes={name: QualityAxisReport(status=QualityStatus.PASS)
+        for name in ("technical", "visual", "content", "edit", "rights", "story")})
 
 class TestPhase7ProductionStabilization(unittest.TestCase):
     @classmethod
@@ -239,11 +252,17 @@ class TestPhase7ProductionStabilization(unittest.TestCase):
         resumables = run_repository.find_resumable_runs()
         self.assertTrue(any(r.id == run.id for r in resumables))
 
-        # Idempotent stage skip check: Calling for completed stage returns existing output immediately
-        res = asyncio.run(
+        # A legacy COMPLETED label is not evidence of a reusable operation.
+        with self.assertRaisesRegex(ValueError, 'CHECKPOINT_UNVERIFIED'):
+            asyncio.run(orchestrator._run_stage_idempotent(run.id, 'input_normalization', {'raw': 1}, 5))
+        stg1.status = StageStatus.PENDING
+        run_repository.update(run)
+        first = asyncio.run(
             orchestrator._run_stage_idempotent(run.id, "input_normalization", {"raw": 1}, 5)
         )
-        self.assertEqual(res, {"normalized": True})
+        res = asyncio.run(orchestrator._run_stage_idempotent(run.id, 'input_normalization', {'raw': 1}, 5))
+        self.assertEqual(res, first)
+        self.assertEqual(res, req.model_dump(mode='json'))
 
     # -------------------------------------------------------------------------
     # 3. Render Queue, Heartbeats & Stale Job Recovery
@@ -349,8 +368,10 @@ class TestPhase7ProductionStabilization(unittest.TestCase):
             stock_requests=2,
         )
 
-        self.assertGreater(cost.total_cost_usd, 0.0)
-        self.assertGreater(cost.cost_per_output_minute, 0.0)
+        self.assertGreater(cost.known_cost_estimate_usd, 0.0)
+        self.assertIsNone(cost.total_cost_usd)
+        self.assertIsNone(cost.cost_per_output_minute)
+        self.assertEqual(cost.accounting_basis, 'PARTIAL_REFERENCE_ESTIMATE')
 
         lat = LatencyTracker.calculate_telemetry({
             "input_normalization": 500,
@@ -387,6 +408,7 @@ class TestPhase7ProductionStabilization(unittest.TestCase):
                 sources=[],
             ),
         )
+        attach_review_evidence(run)
         run_repository.create(run)
 
         # 1. Invalid rating should raise ValidationError
@@ -437,12 +459,14 @@ class TestPhase7ProductionStabilization(unittest.TestCase):
 
         # Create synthetic solid image (all black bytes)
         solid_img = Path(self.temp_dir) / "solid_black.jpg"
-        solid_img.write_bytes(b"\x00" * 2000)
+        from PIL import Image
+        Image.new("RGB", (128, 128), "black").save(solid_img)
 
         # Create textured image
         textured_img = Path(self.temp_dir) / "textured.jpg"
-        textured_bytes = bytes([i % 256 for i in range(25000)])
-        textured_img.write_bytes(textured_bytes)
+        image = Image.new("RGB", (128, 128))
+        image.putdata([(255, 255, 255) if (x + y) % 2 else (0, 0, 0) for y in range(128) for x in range(128)])
+        image.save(textured_img, quality=100)
 
         is_empty_solid, var_solid = qc_engine.analyze_frame_variance(solid_img)
         self.assertTrue(is_empty_solid)
@@ -527,7 +551,11 @@ class TestPhase7ProductionStabilization(unittest.TestCase):
                 file_size_bytes=len(art_path.read_bytes()),
             ),
         )
+        approved_run.status = ProductionRunStatus.READY
+        attach_review_evidence(approved_run)
         run_repository.create(approved_run)
+        HumanReviewService(storage_dir=Path(self.temp_dir) / "publication-reviews").submit_review(
+            approved_run.id, "test_editor", decision="APPROVED")
 
         req2 = PublicationRequest(
             run_id=approved_run.id,

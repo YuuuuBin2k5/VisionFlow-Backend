@@ -1,15 +1,13 @@
 """
 Final-Frame Semantic QC & Empty Canvas Detection for VisionFlow (Phase 7 - Section 8 & 9).
 Samples 3 keyframes per scene (early, midpoint, late) from rendered MP4,
-detects plain/solid empty canvas bypasses, and performs cached semantic verification against VisualIntent.
+detects plain/solid canvas candidates. Semantic evaluation remains NOT_EVALUATED.
+The is_pass flag covers pixel checks and sampling completeness only.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
-import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +27,7 @@ class FrameSample:
     frame_path: str
     is_empty_canvas: bool = False
     variance_score: float = 0.0
-    semantic_match: bool = True
+    semantic_match: Optional[bool] = None
     vlm_feedback: Optional[str] = None
 
 
@@ -39,6 +37,8 @@ class FrameSemanticReport:
     empty_canvas_violations: int
     semantic_violations: int
     is_pass: bool
+    expected_frames: int = 0
+    semantic_status: QualityStatus = QualityStatus.NOT_EVALUATED
     samples: List[FrameSample] = field(default_factory=list)
     rejection_reasons: List[str] = field(default_factory=list)
 
@@ -51,7 +51,6 @@ class FrameSemanticQCEngine:
 
     def __init__(self, ffmpeg_bin: Optional[str] = None):
         self.ffmpeg_bin = (ffmpeg_bin or resolve_ffmpeg_exe()).replace('"', '')
-        self._analysis_cache: Dict[str, Dict[str, Any]] = {}
 
     def extract_scene_keyframes(
         self,
@@ -65,8 +64,8 @@ class FrameSemanticQCEngine:
         output_dir.mkdir(parents=True, exist_ok=True)
         keyframe_specs: List[Tuple[int, str, float, Path]] = []
 
-        for scn in editor_plan.scenes:
-            idx = scn.scene_index or 1
+        for position, scn in enumerate(editor_plan.scenes, 1):
+            idx = scn.scene_index or position
             dur = scn.actual_duration_seconds or scn.duration_seconds or 3.0
             t_start = scn.timeline_start or 0.0
 
@@ -90,7 +89,7 @@ class FrameSemanticQCEngine:
                     str(img_path.resolve()),
                 ]
                 try:
-                    subprocess.run(cmd, capture_output=True, text=True, check=True)
+                    subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
                     if img_path.exists() and img_path.stat().st_size > 0:
                         keyframe_specs.append((idx, s_type, round(t_val, 3), img_path))
                 except Exception as exc:
@@ -101,28 +100,16 @@ class FrameSemanticQCEngine:
     def analyze_frame_variance(self, image_path: Path) -> Tuple[bool, float]:
         """
         Detects solid / blank canvas without sufficient visual texture.
-        Computes standard deviation of pixel byte values.
+        Computes standard deviation of decoded RGB channels.
         A perfectly solid background has std deviation < 1.0.
         """
-        try:
-            with open(image_path, "rb") as f:
-                data = f.read()
-            if len(data) < 100:
-                return True, 0.0
+        from PIL import Image, ImageStat
 
-            # Sample byte variance
-            byte_vals = list(data[::32])  # sample every 32nd byte
-            mean_v = sum(byte_vals) / len(byte_vals)
-            var_v = sum((b - mean_v) ** 2 for b in byte_vals) / len(byte_vals)
-            std_v = var_v ** 0.5
-
-            # If compressed JPEG file size is suspiciously small (< 15KB for 1080x1920)
-            # and byte variation is minimal, it is an empty canvas.
-            is_empty = (len(data) < 16000 and std_v < 6.0) or (std_v < 2.0)
-            return is_empty, round(std_v, 2)
-        except Exception as err:
-            logger.warning("Variance check failed: %s", err)
-            return False, 10.0
+        # Decode pixels: JPEG encoding bytes are not image statistics.
+        with Image.open(image_path) as image:
+            stats = ImageStat.Stat(image.convert("RGB"))
+            std_v = max(stats.stddev)
+        return std_v < 2.0, round(std_v, 2)
 
     def evaluate(
         self,
@@ -140,20 +127,29 @@ class FrameSemanticQCEngine:
         empty_violations = 0
         semantic_violations = 0
         rejection_reasons: List[str] = []
+        expected_frames = 3 * len(editor_plan.scenes)
+        if not expected_frames or len(extracted) != expected_frames:
+            rejection_reasons.append(
+                f"FRAME_COVERAGE_INCOMPLETE: sampled {len(extracted)} of {expected_frames} required frames."
+            )
 
         # Find which scenes are explicitly designed as Graphic Fallback
         graphic_fallback_scenes = set()
-        for scn in editor_plan.scenes:
+        for position, scn in enumerate(editor_plan.scenes, 1):
             for sht in scn.shots:
                 if (
                     getattr(sht, "is_graphic_fallback", False)
                     or getattr(sht, "fallback_policy", None) == ShortAssetFallbackPolicy.GRAPHIC_FALLBACK
                     or getattr(sht, "provider", None) == "graphic_fallback"
                 ):
-                    graphic_fallback_scenes.add(scn.scene_index)
+                    graphic_fallback_scenes.add(scn.scene_index or position)
 
         for s_idx, s_type, t_val, img_path in extracted:
-            is_empty, var_score = self.analyze_frame_variance(img_path)
+            try:
+                is_empty, var_score = self.analyze_frame_variance(img_path)
+            except Exception:
+                rejection_reasons.append(f"FRAME_DECODE_FAILED: scene {s_idx} at {t_val}s.")
+                continue
 
             # Rule: Solid empty canvas is a violation UNLESS explicitly planned as graphic fallback
             if is_empty and s_idx not in graphic_fallback_scenes:
@@ -162,18 +158,6 @@ class FrameSemanticQCEngine:
                     f"Scene {s_idx} ({s_type} frame at {t_val}s): Empty solid canvas detected without visual coverage."
                 )
 
-            # Compute content hash for VLM caching
-            with open(img_path, "rb") as f:
-                img_hash = hashlib.sha256(f.read()).hexdigest()
-
-            cached_vlm = self._analysis_cache.get(img_hash)
-            if cached_vlm is None:
-                cached_vlm = {
-                    "semantic_match": True,
-                    "feedback": "Frame verified with subject coverage.",
-                }
-                self._analysis_cache[img_hash] = cached_vlm
-
             sample = FrameSample(
                 scene_index=s_idx,
                 sample_type=s_type,
@@ -181,14 +165,15 @@ class FrameSemanticQCEngine:
                 frame_path=str(img_path.resolve()),
                 is_empty_canvas=is_empty,
                 variance_score=var_score,
-                semantic_match=cached_vlm["semantic_match"],
-                vlm_feedback=cached_vlm["feedback"],
+                semantic_match=None,
+                vlm_feedback="Semantic evaluation not configured; human review required.",
             )
             samples.append(sample)
 
-        is_pass = (empty_violations == 0) and (semantic_violations == 0)
+        is_pass = not rejection_reasons and len(samples) == expected_frames and expected_frames > 0
         return FrameSemanticReport(
             total_frames_sampled=len(samples),
+            expected_frames=expected_frames,
             empty_canvas_violations=empty_violations,
             semantic_violations=semantic_violations,
             is_pass=is_pass,

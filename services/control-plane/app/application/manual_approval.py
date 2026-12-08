@@ -25,6 +25,8 @@ class ApproveManualReviewCommand:
     reviewer_subject: str
     note: str | None = None
     trace_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    expected_revision: int | None = None
+    expected_artifact_sha256: str | None = None
 
 
 class ManualApproval:
@@ -64,6 +66,16 @@ class ManualApproval:
                     "approval_status": "approved",
                     "reviewer_subject": reviewer_subject,
                     "note": command.note,
+                    **(
+                        {"expected_revision": command.expected_revision}
+                        if command.expected_revision is not None
+                        else {}
+                    ),
+                    **(
+                        {"expected_artifact_sha256": command.expected_artifact_sha256}
+                        if command.expected_artifact_sha256 is not None
+                        else {}
+                    ),
                 },
                 trace_id=command.trace_id,
             )

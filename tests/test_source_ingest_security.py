@@ -13,6 +13,7 @@ import os
 import sys
 from pathlib import Path
 import pytest
+from unittest.mock import patch
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
@@ -25,6 +26,15 @@ from production.source_ingest import (
     validate_remote_url_safety,
     probe_media,
 )
+
+
+@pytest.mark.parametrize('path', [r'\\server\share\private.mp4', '//server/share/private.mp4', r'\\?\C:\private.mp4', 'C:private.mp4'])
+def test_local_provider_rejects_network_and_device_paths_before_filesystem_lookup(path):
+    from production.source_ingest import UploadedFileProvider
+    from production.contracts import SourceInput, SourceKind
+    with patch.object(Path, 'resolve', side_effect=AssertionError('No filesystem/network lookup allowed')):
+        with pytest.raises(SecurityValidationError, match='Network, device'):
+            UploadedFileProvider().resolve_to_local_file(SourceInput(source_id='test', kind=SourceKind.VIDEO, file_ref=path))
 
 
 def test_ip_private_or_restricted_detection():

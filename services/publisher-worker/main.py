@@ -9,7 +9,11 @@ from pathlib import Path
 
 import requests
 
-from visionflow_publisher.youtube_resumable import YouTubeResumableUploader, YouTubeUploadMetadata
+from visionflow_publisher.youtube_resumable import UploadOutcomeUnknown, YouTubeResumableUploader, YouTubeUploadMetadata
+
+
+class PublicationLeaseActive(RuntimeError):
+    """Another worker still owns the attempt."""
 
 
 def _required(name: str) -> str:
@@ -28,10 +32,17 @@ def _service_token(session: requests.Session, base_url: str) -> str:
     return token
 
 
-def _upload_manifest(session: requests.Session, manifest: dict[str, object]) -> tuple[str, str]:
+def _upload_manifest(session: requests.Session, manifest: dict[str, object], *, on_session=None) -> tuple[str, str]:
     with tempfile.TemporaryDirectory(prefix="visionflow-publish-") as directory:
         artifact_path = Path(directory) / "final.mp4"
         _download_verified_artifact(session, manifest, artifact_path)
+        resume_url = manifest.get("resume_upload_session_url")
+        if isinstance(resume_url, str) and on_session is not None:
+            uploaded = YouTubeResumableUploader(session).resume(
+                upload_url=resume_url, access_token=str(manifest["access_token"]),
+                video_path=artifact_path, on_session=on_session,
+            )
+            return uploaded.video_id, uploaded.url
 
         # The control-plane manifest is canonical.  This adapter may trim and
         # upload it, but must not rewrite titles/descriptions or add #Shorts.
@@ -55,6 +66,7 @@ def _upload_manifest(session: requests.Session, manifest: dict[str, object]) -> 
         uploaded = YouTubeResumableUploader(session).upload(
             access_token=str(manifest["access_token"]),
             video_path=artifact_path,
+            on_session=on_session,
             metadata=YouTubeUploadMetadata(
                 title=title[:100],
                 description=description[:5000],
@@ -110,6 +122,17 @@ def execute(workflow_run_id: str, organization_id: str) -> str:
     return video_url
 
 
+def _conflict_code(response) -> str | None:
+    if response.status_code != 409 or not response.headers.get("content-type", "").startswith("application/json"):
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    return detail.get("code") if isinstance(detail, dict) else None
+
+
 def execute_publication_attempt(publication_attempt_id: str, organization_id: str) -> str | None:
     """Publish one durable retry; a finalized attempt is an idempotent no-op."""
     base_url = _required("VISIONFLOW_CONTROL_PLANE_URL").rstrip("/")
@@ -119,46 +142,58 @@ def execute_publication_attempt(publication_attempt_id: str, organization_id: st
     claim = session.post(
         f"{base_url}/integrations/youtube/publication-attempts/{publication_attempt_id}/claim",
         headers=headers,
-        json={"organization_id": organization_id},
+        json={"organization_id": organization_id, "supports_resume": True},
         timeout=(5, 30),
     )
     if claim.status_code == 409:
-        detail = claim.json().get("detail") if claim.headers.get("content-type", "").startswith("application/json") else None
-        code = detail.get("code") if isinstance(detail, dict) else None
-        if code == "PUBLICATION_ATTEMPT_ALREADY_FINALIZED":
+        code = _conflict_code(claim)
+        if code in {"PUBLICATION_ATTEMPT_ALREADY_FINALIZED", "PUBLICATION_ATTEMPT_RECONCILING"}:
             return None
-        raise RuntimeError("Publication attempt is currently leased")
+        raise PublicationLeaseActive("Publication attempt is currently leased")
     claim.raise_for_status()
     manifest = claim.json()
     if not isinstance(manifest, dict):
         raise RuntimeError("Control Plane did not issue publication attempt manifest")
-    mark_uploading = session.post(
-        f"{base_url}/integrations/youtube/publication-attempts/{publication_attempt_id}/mark-uploading",
-        headers=headers,
-        json={
-            "organization_id": organization_id,
-            "publisher_connection_id": manifest["publisher_connection_id"],
-            "lease_token": manifest["lease_token"],
-        },
-        timeout=(5, 30),
-    )
-    mark_uploading.raise_for_status()
-    video_id, video_url = _upload_manifest(session, manifest)
+    attempt_url = f"{base_url}/integrations/youtube/publication-attempts/{publication_attempt_id}"
+    ownership = {
+        "organization_id": organization_id,
+        "publisher_connection_id": manifest["publisher_connection_id"],
+        "lease_token": manifest["lease_token"],
+    }
+
+    def register_upload_session(url: str) -> None:
+        try:
+            saved = session.post(
+                f"{attempt_url}/upload-session", headers=headers,
+                json={**ownership, "session_url": url}, timeout=(5, 30),
+            )
+            saved.raise_for_status()
+        except requests.RequestException:
+            raise RuntimeError("Could not record YouTube upload session before transfer") from None
+
+    if manifest.get("requires_upload_session_receipt") is True:
+        try:
+            video_id, video_url = _upload_manifest(session, manifest, on_session=register_upload_session)
+        except UploadOutcomeUnknown as exc:
+            raise PublicationLeaseActive("Awaiting reconciliation of saved upload") from exc
+    else:
+        mark_uploading = session.post(
+            f"{attempt_url}/mark-uploading", headers=headers, json=ownership, timeout=(5, 30),
+        )
+        mark_uploading.raise_for_status()
+        video_id, video_url = _upload_manifest(session, manifest)
     completed = session.post(
-        f"{base_url}/integrations/youtube/publication-attempts/{publication_attempt_id}/complete",
+        f"{attempt_url}/complete",
         headers=headers,
-        json={
-            "organization_id": organization_id,
-            "publisher_connection_id": manifest["publisher_connection_id"],
-            "lease_token": manifest["lease_token"],
-            "video_id": video_id,
-            "video_url": video_url,
-        },
+        json={**ownership, "video_id": video_id, "video_url": video_url},
         timeout=(5, 30),
     )
-    # A network retry after a successful completion sees the terminal state.
-    if completed.status_code != 409:
-        completed.raise_for_status()
+    # A rejected completion may be an expired lease or a mismatched result.
+    # Return a URL only after Control Plane accepted the result.
+    if manifest.get("requires_upload_session_receipt") is True and _conflict_code(completed) == "YOUTUBE_PUBLICATION_UNVERIFIED":
+        # Control Plane already committed the video ID for read-only reconciliation.
+        return None
+    completed.raise_for_status()
     return video_url
 
 
@@ -180,8 +215,11 @@ def record_publication_attempt_failure(publication_attempt_id: str, organization
         json={"organization_id": organization_id, "failure_code": failure_code},
         timeout=(5, 30),
     )
-    if response.status_code != 409:
-        response.raise_for_status()
+    if response.status_code == 409 and response.headers.get("content-type", "").startswith("application/json"):
+        detail = response.json().get("detail")
+        if isinstance(detail, dict) and detail.get("code") == "PUBLICATION_ATTEMPT_ALREADY_FINALIZED":
+            return
+    response.raise_for_status()
 
 
 if __name__ == "__main__":

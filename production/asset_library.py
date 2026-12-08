@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from production.contracts import VisualIntent
 from production.license_gate import LicenseDecision, LicenseGate
+from production.tenant_scope import scoped_path
 
 if TYPE_CHECKING:
     from production.stock_pipeline import NormalizedAssetCandidate
@@ -251,8 +252,12 @@ class JsonAssetLibrary(AssetLibrary):
 
     def __init__(self, path: Path | None = None):
         configured = os.getenv("VISIONFLOW_ASSET_LIBRARY_PATH")
-        self.path = path or (Path(configured) if configured else DEFAULT_LIBRARY_PATH)
+        self._base_path = path or (Path(configured) if configured else DEFAULT_LIBRARY_PATH)
         self._lock = threading.RLock()
+
+    @property
+    def path(self) -> Path:
+        return scoped_path(self._base_path)
 
     def list_records(self) -> list[AssetLibraryRecord]:
         with self._lock:

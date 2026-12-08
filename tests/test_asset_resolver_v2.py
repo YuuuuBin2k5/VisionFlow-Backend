@@ -102,6 +102,35 @@ def test_missing_pixabay_key_skips_without_http(monkeypatch):
     assert asyncio.run(provider.search("roman", 20)) == []
 
 
+def test_pixabay_retries_one_rate_limit_response(monkeypatch, tmp_path):
+    class Response:
+        def __init__(self, status_code, headers, payload):
+            self.status_code = status_code
+            self.headers = headers
+            self.content = json.dumps(payload).encode()
+            self._payload = payload
+
+        def raise_for_status(self):
+            assert self.status_code < 400
+
+        def json(self):
+            return self._payload
+
+    responses = iter([
+        Response(429, {"Retry-After": "0", "X-RateLimit-Reset": "0"}, {}),
+        Response(200, {"X-RateLimit-Remaining": "99"}, {"hits": []}),
+    ])
+    monkeypatch.setattr("production.stock_pipeline.requests.get", lambda *args, **kwargs: next(responses))
+    provider = PixabayProvider(
+        api_key="key",
+        cache=JsonTTLCache(tmp_path / "pixabay.json"),
+        min_request_interval_sec=0,
+    )
+
+    assert asyncio.run(provider.search("roman", 20)) == []
+    assert provider.rate_limit_remaining == 99
+
+
 def test_cache_is_reused_for_at_least_24_hours(tmp_path, monkeypatch):
     cache = JsonTTLCache(tmp_path / "cache.json", ttl_seconds=1)
     assert cache.ttl_seconds == DAY_SECONDS

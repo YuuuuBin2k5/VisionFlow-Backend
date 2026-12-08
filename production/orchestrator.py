@@ -7,6 +7,7 @@ and dependency invalidation rules. Honest STUB vs REAL execution tracking.
 from __future__ import annotations
 
 import asyncio
+import threading
 import hashlib
 import json
 import logging
@@ -69,6 +70,7 @@ ORDERED_STAGES = [
     "editor_planning",
     "tts_timing",
     "timeline_compose",
+    "render_handoff",
     "final_qc",
 ]
 
@@ -88,6 +90,7 @@ STAGE_REALITY_MAP = {
     "editor_planning": "REAL",
     "tts_timing": "REAL",
     "timeline_compose": "REAL",
+    "render_handoff": "REAL",
     "final_qc": "REAL",
 }
 
@@ -106,15 +109,32 @@ STAGE_PROGRESS_MAP = {
     "editor_planning": 80,
     "tts_timing": 88,
     "timeline_compose": 94,
+    "render_handoff": 97,
     "final_qc": 100,
 }
 
 
 
+
+# The actual data dependencies, not just positions in the UI progress list.
+STAGE_DEPENDENCIES = {
+    "input_normalization": set(), "source_ingest": {"input_normalization"},
+    "scene_indexing": {"source_ingest"}, "scene_analysis": {"scene_indexing"},
+    "scene_embedding": {"scene_analysis"}, "scene_retrieval": {"scene_embedding"},
+    "research_story": {"scene_analysis"}, "script_generation": {"research_story"},
+    "script_quality_gate": {"script_generation"},
+    "visual_planning": {"script_generation", "script_quality_gate"},
+    "asset_resolution": {"visual_planning"},
+    "editor_planning": {"asset_resolution", "script_generation"},
+    "tts_timing": {"script_generation", "script_quality_gate"},
+    "timeline_compose": {"editor_planning", "tts_timing"},
+    "render_handoff": {"timeline_compose"}, "final_qc": {"render_handoff"},
+}
+
 class ProductionOrchestrator:
     _instance: Optional[ProductionOrchestrator] = None
+    _execution_locks: Dict[str, threading.Lock] = {}
     _active_tasks: Dict[str, asyncio.Task] = {}
-    _stage_cache: Dict[str, Dict[str, Any]] = {}  # key: f"{run_id}:{stage_name}:{input_hash}" -> output
     _stage_execution_counts: Dict[str, int] = {}   # key: f"{run_id}:{stage_name}" -> run count
 
     def __new__(cls) -> ProductionOrchestrator:
@@ -167,13 +187,21 @@ class ProductionOrchestrator:
     @staticmethod
     def compute_input_hash(data: Any) -> str:
         serialized = json.dumps(data, sort_keys=True, default=str)
-        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def get_execution_count(self, run_id: str, stage_name: str) -> int:
         return self._stage_execution_counts.get(f"{run_id}:{stage_name}", 0)
 
     def create_run(self, request: AutoVideoRequest) -> ProductionRun:
-        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        run = self.build_run(request, f"run_{uuid.uuid4().hex[:12]}")
+        return run_repository.create(run)
+
+    def build_run(self, request: AutoVideoRequest, run_id: str) -> ProductionRun:
+        """Build the initial snapshot so the caller can choose its transaction boundary."""
+        from production.execution_intent import bind_execution_intent
+        from production.tenant_scope import current_scope
+
+        scope = current_scope()
         
         stages = [
             ProductionStageRun(
@@ -181,7 +209,7 @@ class ProductionOrchestrator:
                 run_id=run_id,
                 stage_name=stage_name,
                 status=StageStatus.PENDING,
-                execution_mode=STAGE_REALITY_MAP.get(stage_name, "STUB"),
+                execution_mode="NOT_RUN",
                 is_cached=False,
             )
             for stage_name in ORDERED_STAGES
@@ -189,6 +217,7 @@ class ProductionOrchestrator:
 
         run = ProductionRun(
             id=run_id,
+            organization_id=scope.organization_id if scope else None,
             channel_profile_id=request.channel_profile_id,
             run_environment=getattr(request, "run_environment", RunEnvironment.DEV),
             status=ProductionRunStatus.CREATED,
@@ -198,31 +227,80 @@ class ProductionOrchestrator:
             progress_pct=0,
             stages=stages,
         )
-        return run_repository.create(run)
+        bind_execution_intent(run)
+        return run
 
     def get_run(self, run_id: str) -> Optional[ProductionRun]:
         return run_repository.get(run_id)
 
-    async def start_run(self, run_id: str) -> None:
+    async def start_run(self, run_id: str, *, resume=False, expected_revision=None) -> None:
         """Starts asynchronous pipeline execution."""
-        task = asyncio.create_task(self._execute_pipeline(run_id))
+        from production.tenant_scope import current_scope, production_scope
+        run = run_repository.get(run_id)
+        if not run:
+            raise ValueError("Run not found in this organization")
+        existing = self._active_tasks.get(run_id)
+        if existing and not existing.done():
+            raise ValueError('RUN_EXECUTION_BUSY')
+        if run.organization_id:
+            subject = current_scope().subject if current_scope() else None
+            with production_scope(run.organization_id, subject):
+                task = asyncio.create_task(self.resume_run(run_id, expected_revision=expected_revision) if resume else self._execute_pipeline(run_id))
+        else:
+            task = asyncio.create_task(self.resume_run(run_id, expected_revision=expected_revision) if resume else self._execute_pipeline(run_id))
         self._active_tasks[run_id] = task
+        def finished(completed):
+            if self._active_tasks.get(run_id) is completed:
+                self._active_tasks.pop(run_id, None)
+            if not completed.cancelled() and completed.exception() is not None:
+                logger.warning('Background execution stopped for %s (%s)', run_id, type(completed.exception()).__name__)
+        task.add_done_callback(finished)
+
+    async def request_resume(self, run_id: str, expected_revision: int):
+        from production.remote_render import remote_render_enabled, load_remote_run
+        if remote_render_enabled():
+            remote = await asyncio.to_thread(load_remote_run, run_id)
+            if remote:
+                if remote.review_revision != expected_revision:
+                    raise ValueError('STALE_RUN_REVISION: Refresh before resuming')
+                return {'accepted': False, 'message': 'Đã khôi phục trạng thái render hiện tại; không gửi thêm job tới worker.'}
+        run = run_repository.get(run_id)
+        if not run or run.review_revision != expected_revision:
+            raise ValueError('STALE_RUN_REVISION: Refresh before resuming')
+        task = self._active_tasks.get(run_id)
+        lock = self._execution_locks.get(run_id)
+        if (task and not task.done()) or (lock and lock.locked()):
+            raise ValueError('RUN_EXECUTION_BUSY: Phiên xử lý đang chạy')
+        from production.execution_intent import validate_resume
+        validate_resume(run)
+        await self.start_run(run_id, resume=True, expected_revision=expected_revision)
+        return {'accepted': True, 'message': 'Đã nhận yêu cầu tiếp tục đúng phạm vi đã lưu. Kết quả đang chờ xử lý.'}
 
     async def cancel_run(self, run_id: str) -> bool:
+        from production.contracts import PublicationStatus
         from production.remote_render import remote_render_enabled, cancel_remote_render
+        remote = None
         if remote_render_enabled():
-            await asyncio.to_thread(cancel_remote_render, run_id)
+            remote = await asyncio.to_thread(cancel_remote_render, run_id)
         task = self._active_tasks.get(run_id)
         if task and not task.done():
             task.cancel()
-        run_repository.update_status(
-            run_id=run_id,
-            status=ProductionRunStatus.CANCELLED,
-            error_message="Production run cancelled by user",
-        )
+        if remote is not None:
+            return True  # The authoritative cancellation already committed.
+        run = run_repository.get(run_id)
+        if not run:
+            return False
+        run = run.model_copy(deep=True)
+        if run.status != ProductionRunStatus.CANCELLED:
+            run.review_revision += 1
+        run.status = ProductionRunStatus.CANCELLED
+        run.human_review = None
+        run.publication_status = PublicationStatus.NOT_APPROVED
+        run.error_message = 'Production run cancelled by user'
+        run_repository.update(run)
         return True
 
-    async def resume_run(self, run_id: str) -> Optional[ProductionRun]:
+    async def resume_run(self, run_id: str, *, expected_revision=None) -> Optional[ProductionRun]:
         """
         Resumes an unfinished run from its persisted state across process restarts.
         Skips already completed stages and resumes from the first pending/failed stage.
@@ -231,11 +309,17 @@ class ProductionOrchestrator:
         if remote_render_enabled():
             remote = await asyncio.to_thread(load_remote_run, run_id)
             if remote:
+                if expected_revision is not None and remote.review_revision != expected_revision:
+                    raise ValueError('STALE_RUN_REVISION')
                 run_repository.update(remote)
                 return remote
         run = run_repository.get(run_id)
         if not run:
             return None
+        if expected_revision is not None and run.review_revision != expected_revision:
+            raise ValueError('STALE_RUN_REVISION')
+        from production.execution_intent import validate_resume
+        validate_resume(run)
         logger.info("Resuming production run %s from status %s", run_id, run.status)
         await self._execute_pipeline(run_id)
         return run_repository.get(run_id)
@@ -253,6 +337,7 @@ class ProductionOrchestrator:
         run = run_repository.get(run_id)
         if not run:
             return []
+        run = run.model_copy(deep=True)
 
         invalidated_stages: List[str] = []
 
@@ -263,542 +348,277 @@ class ProductionOrchestrator:
         elif change_type == "script_changed":
             invalidated_stages = ["script_quality_gate", "visual_planning", "asset_resolution", "editor_planning", "tts_timing", "timeline_compose", "final_qc"]
 
-        # Reset stage statuses and purge cache keys
+        if invalidated_stages:
+            invalidated_stages.insert(invalidated_stages.index('final_qc'), 'render_handoff')
+        # Reset receipts as well as labels; old approval cannot authorize new bytes.
         for stg_name in invalidated_stages:
-            run_repository.update_stage_status(run_id, stg_name, StageStatus.PENDING, is_cached=False)
-            # Purge cache entries for this run and stage
-            prefix = f"{run_id}:{stg_name}:"
-            keys_to_del = [k for k in self._stage_cache if k.startswith(prefix)]
-            for k in keys_to_del:
-                del self._stage_cache[k]
+            stage = next((s for s in run.stages if s.stage_name == stg_name), None)
+            if stage:
+                stage.status, stage.execution_mode, stage.is_cached = StageStatus.PENDING, 'NOT_RUN', False
+                stage.output_json = stage.output_hash = stage.input_hash = stage.error_code = None
 
+        if invalidated_stages:
+            from production.contracts import PublicationStatus
+            run.review_revision += 1
+            run.human_review = run.render_artifact = run.quality_report = None
+            run.output_video_url = run.quality_score = None
+            run.blocker_count = 0
+            run.publication_status = PublicationStatus.NOT_APPROVED
+            run.status = ProductionRunStatus.EDITOR_PLAN_READY
+            run_repository.update(run)
         return invalidated_stages
 
     # -----------------------------------------------------------------------
     # Stage Execution with Idempotency & Caching
     # -----------------------------------------------------------------------
-    async def _run_stage_idempotent(
-        self,
-        run_id: str,
-        stage_name: str,
-        stage_input_data: Any,
-        target_progress: int,
-    ) -> Dict[str, Any]:
-        """
-        Executes a stage or returns cached output if input_hash matches.
-        Increments execution count ONLY on fresh execution.
-        """
-        input_hash = self.compute_input_hash(stage_input_data)
-        cache_key = f"{run_id}:{stage_name}:{input_hash}"
+    def _stage_input(self, run: ProductionRun, name: str) -> Dict[str, Any]:
+        from production.pipeline_stages import STAGE_VERSION
+        request = run.request.model_dump(mode="json")
+        keys = {
+            "input_normalization": list(request),
+            "source_ingest": ["sources"], "scene_retrieval": ["instruction"],
+            "research_story": ["instruction", "target_duration_sec", "format", "language"],
+            "script_generation": ["input_mode", "raw_script", "structured_payload", "language", "target_duration_sec", "channel_profile_id"],
+            "script_quality_gate": ["target_duration_sec", "channel_profile_id"],
+            "visual_planning": ["channel_profile_id"], "asset_resolution": ["sources", "channel_profile_id"],
+            "tts_timing": ["language", "overrides", "channel_profile_id"],
+            "timeline_compose": ["input_mode", "structured_payload"],
+        }.get(name, [])
+        if name in {"research_story", "visual_planning", "asset_resolution", "render_handoff"} and (
+            run.request.overrides.get("editorial_schedule") or run.request.overrides.get("require_remote_render")
+        ):
+            keys = [*keys, "overrides"]
+        artifacts = {}
+        if name == 'render_handoff':
+            artifacts['editor_plan'] = run.editor_plan.model_dump(mode='json') if run.editor_plan else None
+        if name == 'final_qc':
+            artifacts['artifact'] = run.render_artifact.model_dump(mode='json') if run.render_artifact else None
+        if name == 'tts_timing':
+            artifacts['script'] = run.script_plan.model_dump(mode='json') if run.script_plan else None
+        return {"version": STAGE_VERSION, "stage": name, 'artifacts': artifacts,
+                "request": {key: request.get(key) for key in keys},
+                "dependencies": {key: next((s.output_hash for s in run.stages if s.stage_name == key), None)
+                                 for key in STAGE_DEPENDENCIES[name]}}
 
-        # Check in-memory cache
-        if cache_key in self._stage_cache:
-            cached_output = self._stage_cache[cache_key]
-            run_repository.update_stage_status(
-                run_id=run_id,
-                stage_name=stage_name,
-                status=StageStatus.COMPLETED,
-                output_json=cached_output,
-                is_cached=True,
-            )
-            existing_run = run_repository.get(run_id)
-            current_st = existing_run.status if existing_run else ProductionRunStatus.INPUT_NORMALIZED
-            run_repository.update_status(run_id, current_st, current_stage=stage_name, progress_pct=target_progress)
-            return cached_output
-
-        # Check if already completed in persisted run (resumption across process restarts)
-        existing_run = run_repository.get(run_id)
-        if existing_run:
-            for stg in existing_run.stages:
-                if stg.stage_name == stage_name and stg.status == StageStatus.COMPLETED and stg.output_json:
-                    logger.info("Resumption: stage %s for run %s already completed, skipping rerun", stage_name, run_id)
-                    current_st = existing_run.status or ProductionRunStatus.INPUT_NORMALIZED
-                    run_repository.update_status(run_id, current_st, current_stage=stage_name, progress_pct=target_progress)
-                    return stg.output_json
-
-        # Fresh execution
-        count_key = f"{run_id}:{stage_name}"
-        self._stage_execution_counts[count_key] = self._stage_execution_counts.get(count_key, 0) + 1
-
-        start_time = time.time()
-        run_repository.update_stage_status(run_id, stage_name, StageStatus.RUNNING, is_cached=False)
-        existing_run = run_repository.get(run_id)
-        current_st = existing_run.status if existing_run else ProductionRunStatus.INPUT_NORMALIZED
-        run_repository.update_status(run_id, current_st, current_stage=stage_name, progress_pct=target_progress)
-
-        # Execution logic based on reality map
-        is_real = STAGE_REALITY_MAP.get(stage_name) == "REAL"
-        output_payload: Dict[str, Any] = {
-            "stage": stage_name,
-            "status": "ok",
-            "mode": "REAL" if is_real else "STUB",
-            "timestamp": time.time(),
-        }
-        if isinstance(stage_input_data, dict):
-            output_payload.update(stage_input_data)
-        elif isinstance(stage_input_data, list):
-            output_payload["items"] = stage_input_data
-
-        # Small async yield
-        await asyncio.sleep(0.05)
-
-        duration_ms = int((time.time() - start_time) * 1000)
-        self._stage_cache[cache_key] = output_payload
-
-        run_repository.update_stage_status(
-            run_id=run_id,
-            stage_name=stage_name,
-            status=StageStatus.COMPLETED,
-            duration_ms=duration_ms,
-            output_json=output_payload,
-            is_cached=False,
-        )
-        return output_payload
-
-    # -----------------------------------------------------------------------
-    # Retry Single Stage (Case B)
-    # -----------------------------------------------------------------------
-    async def retry_stage(self, run_id: str, stage_name: str) -> None:
-        """
-        Retries ONLY the specified stage and downstream dependents without
-        re-running previously completed upstream stages.
-        """
-        run = run_repository.get(run_id)
+    async def _run_stage_idempotent(self, run_id: str, stage_name: str,
+                                    stage_input_data: Any, target_progress: int, *, operation=None, repository=None,
+                                    remote_handoff=None) -> Dict[str, Any]:
+        import inspect
+        from production.pipeline_stages import ScheduledIdeaAlreadyUsed, STAGE_VERSION, execute_stage, validate_output, skip_reason
+        from production.provider_routing import capture_provider_events
+        from production.blocking import run_blocking
+        repository = repository if repository is not None else run_repository
+        run = repository.get(run_id)
         if not run:
-            raise ValueError(f"Run {run_id} not found")
+            raise ValueError("Run not found in this organization")
+        run = run.model_copy(deep=True)
+        stage = next((s for s in run.stages if s.stage_name == stage_name), None)
+        if stage is None or stage_name not in ORDERED_STAGES:
+            raise ValueError("Unknown stage")
+        digest = self.compute_input_hash(stage_input_data)
+        revision = run.review_revision
+        request_hash = self.compute_input_hash(run.request.model_dump(mode="json"))
+        if stage.status in (StageStatus.COMPLETED, StageStatus.SKIPPED):
+            try:
+                if stage.output_version != STAGE_VERSION or stage.input_hash != digest or stage.output_json is None:
+                    raise ValueError("CHECKPOINT_UNVERIFIED_OR_INPUT_CHANGED: explicit retry is required")
+                if stage.output_hash != self.compute_input_hash(stage.output_json):
+                    raise ValueError("CHECKPOINT_OUTPUT_CHANGED: explicit retry is required")
+                if stage.status == StageStatus.COMPLETED:
+                    await run_blocking(validate_output, run.model_copy(deep=True), stage_name, stage.output_json)
+            except Exception:
+                stage.status, stage.execution_mode, stage.is_cached = StageStatus.FAILED, 'NOT_RUN', False
+                stage.error_code = 'CHECKPOINT_INVALID'
+                run.status = ProductionRunStatus.FAILED
+                run.error_message = f'Không thể dùng lại kết quả bước {stage_name}; cần kiểm tra hoặc thử lại.'
+                repository.update(run)
+                raise
+            stage.is_cached = True
+            stage.execution_mode = "CACHED" if stage.status == StageStatus.COMPLETED else "NOT_RUN"
+            if stage_name == 'final_qc' and stage.result_status:
+                run.status = stage.result_status
+            run.progress_pct, run.current_stage = target_progress, stage_name
+            repository.update(run)
+            return stage.output_json
+        stage.status, stage.is_cached, stage.execution_mode = StageStatus.RUNNING, False, "NOT_RUN"
+        stage.input_hash, stage.output_version = digest, STAGE_VERSION
+        stage.attempt_id = uuid.uuid4().hex
+        stage.output_json = stage.output_hash = stage.error_code = None
+        stage.provider_events = []
+        run.current_stage = stage_name
+        run.progress_pct = min(run.progress_pct, max(0, target_progress - 1))
+        repository.update(run)
+        attempt = stage.attempt_id
+        started = time.perf_counter()
+        provider_events = []
+        try:
+            reason = skip_reason(run, stage_name)
+            if reason:
+                output = {"items": [], "skip_reason": reason}
+                stage.status = StageStatus.SKIPPED
+            else:
+                key = f"{run_id}:{stage_name}"
+                self._stage_execution_counts[key] = self._stage_execution_counts.get(key, 0) + 1
+                from production.gemini_budget import provider_budget_execution
+                with capture_provider_events() as provider_events, provider_budget_execution(run_id, revision, stage_name, attempt):
+                    output = (
+                        operation(run) if operation else execute_stage(run, stage_name, self, remote_handoff=remote_handoff)
+                    )
+                    if inspect.isawaitable(output):
+                        output = await output
+                await run_blocking(validate_output, run, stage_name, output)
+                stage.status, stage.execution_mode = StageStatus.COMPLETED, "REAL"
+            latest = repository.get(run_id)
+            latest_stage = next((s for s in latest.stages if s.stage_name == stage_name), None) if latest else None
+            if (not latest or latest.review_revision != revision or latest_stage is None or latest_stage.attempt_id != attempt
+                    or latest_stage.status != StageStatus.RUNNING
+                    or latest.status == ProductionRunStatus.CANCELLED
+                    or self.compute_input_hash(latest.request.model_dump(mode="json")) != request_hash):
+                raise ValueError("STALE_STAGE_RESULT")
+            stage.output_json = output
+            stage.output_hash = self.compute_input_hash(output)
+            stage.duration_ms = int((time.perf_counter() - started) * 1000)
+            stage.error_code = None
+            stage.provider_events = provider_events
+            for event in provider_events:
+                if event['outcome'] == 'RETURNED':
+                    run.provider_execution[event['role']] = ('LOCAL_FALLBACK' if event['fallback_reason']
+                        else 'SDK_RETURNED' if event['provider'].startswith('Gemini') else 'LOCAL_OR_CUSTOM')
+            stage.result_status = run.status
+            run.progress_pct = target_progress
+            if stage_name == "script_generation" and run.script_plan is not None and run.original_script_plan is None:
+                run.original_script_plan = run.script_plan.model_copy(deep=True)
+            if stage_name == "script_quality_gate":
+                run.editorial_learning_record = self._learning_record_from_gate(run)
+            repository.update_stage_result(run, stage_name, revision, attempt)
+            return output
+        except (Exception, asyncio.CancelledError) as error:
+            latest = repository.get(run_id)
+            current = next((s for s in latest.stages if s.stage_name == stage_name), None) if latest else None
+            if (latest and latest.review_revision == revision and current and current.attempt_id == attempt
+                    and current.status == StageStatus.RUNNING
+                    and latest.status != ProductionRunStatus.CANCELLED):
+                failed = latest.model_copy(deep=True)
+                current = next(s for s in failed.stages if s.stage_name == stage_name)
+                current.status, current.execution_mode = StageStatus.FAILED, "NOT_RUN"
+                current.output_json = current.output_hash = None
+                current.provider_events = provider_events
+                current.error_code = "STAGE_CANCELLED" if isinstance(error, asyncio.CancelledError) else type(error).__name__
+                if isinstance(error, ScheduledIdeaAlreadyUsed):
+                    current.error_code = error.code
+                failed.status = ProductionRunStatus.CANCELLED if isinstance(error, asyncio.CancelledError) else ProductionRunStatus.FAILED
+                failed.error_message = f"Stage {stage_name} failed: {error}"
+                repository.update(failed)
+            raise
 
-        if stage_name not in ORDERED_STAGES:
-            raise ValueError(f"Unknown stage {stage_name}")
+    async def retry_stage(self, run_id: str, stage_name: str) -> None:
+        from production.blocking import run_blocking
+        from production.remote_render import remote_render_enabled, load_remote_run
+        from production.pipeline_stages import STAGE_VERSION
+        from production.pipeline_stages import validate_output
+        from production.contracts import PublicationStatus
+        run = run_repository.get(run_id)
+        if not run or stage_name not in ORDERED_STAGES:
+            raise ValueError("Run or stage not found")
+        if self._execution_locks.get(run_id) and self._execution_locks[run_id].locked():
+            raise ValueError("RUN_EXECUTION_BUSY")
+        if remote_render_enabled() and await asyncio.to_thread(load_remote_run, run_id):
+            raise ValueError("REMOTE_RENDER_REQUIRES_RECONCILIATION: use the worker recovery flow")
+        reset = {stage_name}
+        for name in ORDERED_STAGES:
+            if reset.intersection(STAGE_DEPENDENCIES[name]):
+                reset.add(name)
+        # A downstream retry cannot silently rebuild missing/unverified upstream
+        # results and incur unrelated provider side effects.
+        for name in ORDERED_STAGES[:ORDERED_STAGES.index(stage_name)]:
+            if name in reset:
+                continue
+            checkpoint = next((s for s in run.stages if s.stage_name == name), None)
+            if not checkpoint or checkpoint.status not in (StageStatus.COMPLETED, StageStatus.SKIPPED) or checkpoint.output_version != STAGE_VERSION:
+                raise ValueError(f"UPSTREAM_CHECKPOINT_REQUIRED: {name}")
+            if checkpoint.output_json is None or checkpoint.output_hash != self.compute_input_hash(checkpoint.output_json):
+                raise ValueError(f'UPSTREAM_CHECKPOINT_INVALID: {name}')
+            if checkpoint.status == StageStatus.COMPLETED:
+                await run_blocking(validate_output, run.model_copy(deep=True), name, checkpoint.output_json)
+        run = run.model_copy(deep=True)
+        for stage in run.stages:
+            if stage.stage_name in reset:
+                stage.status, stage.execution_mode, stage.is_cached = StageStatus.PENDING, "NOT_RUN", False
+                stage.output_json = stage.output_hash = stage.input_hash = stage.error_code = None
+        run.review_revision += 1
+        run.human_review = run.quality_report = None
+        run.quality_score = None
+        run.blocker_count = 0
+        run.publication_status = PublicationStatus.NOT_APPROVED
+        if "render_handoff" in reset:
+            run.render_artifact = None
+            run.output_video_url = None
+        run.status = ProductionRunStatus.INPUT_NORMALIZED
+        run.error_message = None
+        from production.execution_intent import bind_execution_intent
+        bind_execution_intent(run, reset)
+        run_repository.update(run)
+        await self._execute_pipeline(run_id, selected_stages=reset)
 
-        stage_idx = ORDERED_STAGES.index(stage_name)
-        # Purge cache for target stage to force re-execution
-        prefix = f"{run_id}:{stage_name}:"
-        for k in list(self._stage_cache.keys()):
-            if k.startswith(prefix):
-                del self._stage_cache[k]
-
-        # Execute only from this stage onwards
-        for i in range(stage_idx, len(ORDERED_STAGES)):
-            stg = ORDERED_STAGES[i]
-            prog = STAGE_PROGRESS_MAP[stg]
-            input_data = {"run_id": run_id, "instruction": run.request.instruction, "stage": stg}
-            await self._run_stage_idempotent(run_id, stg, input_data, prog)
-
-    async def _execute_pipeline(self, run_id: str) -> None:
+    async def _execute_pipeline(self, run_id: str, selected_stages=None) -> None:
+        from contextlib import nullcontext
+        from production.tenant_scope import current_scope, production_scope
         run = run_repository.get(run_id)
         if not run:
             return
-
-        run_repository.update_status(run_id, ProductionRunStatus.INPUT_NORMALIZED, progress_pct=5)
-
+        lock = self._execution_locks.setdefault(run_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise ValueError('RUN_EXECUTION_BUSY')
         try:
-            # 1. Normalization (REAL)
-            await self._run_stage_idempotent(run_id, "input_normalization", run.request.model_dump(), 5)
-
-            # 2. Source Ingest (REAL)
-            ingested_sources = []
-            for src_input in run.request.sources:
-                try:
-                    ingested_rec = source_ingest_service.ingest_source(src_input)
-                    ingested_sources.append(ingested_rec)
-                except Exception:
-                    pass
-            ingest_payload = [s.model_dump(mode="json") for s in ingested_sources]
-            await self._run_stage_idempotent(run_id, "source_ingest", ingest_payload, 15)
-
-            # 3. Scene Indexing (REAL)
-            all_indexed_scenes = []
-            for src_rec in ingested_sources:
-                scenes = scene_indexer.index_source(src_rec)
-                all_indexed_scenes.extend(scenes)
-            indexing_payload = [s.model_dump(mode="json") for s in all_indexed_scenes]
-            await self._run_stage_idempotent(run_id, "scene_indexing", indexing_payload, 25)
-
-            # 4. Scene Analysis (REAL)
-            analyzed_scenes = []
-            for src_rec in ingested_sources:
-                scenes = source_analyzer.analyze_source_scenes(src_rec)
-                analyzed_scenes.extend(scenes)
-            analysis_payload = [s.model_dump(mode="json") for s in analyzed_scenes]
-            await self._run_stage_idempotent(run_id, "scene_analysis", analysis_payload, 35)
-
-            # 5. Scene Embedding (REAL)
-            indexed_embeddings_count = 0
-            for scn in analyzed_scenes:
-                embedding_service.index_scene_embedding(scn)
-                indexed_embeddings_count += 1
-            embedding_payload = {"embedded_scenes": indexed_embeddings_count}
-            await self._run_stage_idempotent(run_id, "scene_embedding", embedding_payload, 45)
-
-            # 6. Scene Retrieval (REAL)
-            retrieved_candidates = []
-            if run.request.instruction:
-                retrieved_candidates = embedding_service.search_scenes(run.request.instruction, top_k=5)
-            retrieval_payload = [r.model_dump(mode="json") for r in retrieved_candidates]
-            await self._run_stage_idempotent(run_id, "scene_retrieval", retrieval_payload, 50)
-
-            # 7. Research, Story & Script Pipeline with InputMode branching
-            target_dur = float(run.request.target_duration_sec or 55.0)
-
-            if run.request.input_mode == InputMode.SCRIPT:
-                # SCRIPT MODE: Skip research_story stage
-                run_repository.update_stage_status(
-                    run_id=run_id,
-                    stage_name="research_story",
-                    status=StageStatus.SKIPPED,
-                    error_code="SKIPPED_BY_INPUT_MODE",
-                )
-                # Parse raw_script
-                title_hint = (run.request.instruction or run.request.raw_script or "Tự động")[:25]
-                script_plan = ScriptParser.parse(
-                    raw_text=run.request.raw_script or run.request.instruction or "",
-                    default_title=f"Kịch bản {title_hint}",
-                )
-                run.script_plan = script_plan
-                script_payload = script_plan.model_dump(mode="json")
-                await self._run_stage_idempotent(run_id, "script_generation", script_payload, 60)
-
-                # Script Quality Gate
-                script_gate_report = script_quality_gate.evaluate(
-                    script_plan=script_plan,
-                    fact_pack=None,
-                    target_duration_sec=target_dur,
-                    run_id=run_id,
-                    enforce_retention=self._retention_policy_enabled(run),
-                )
-                run.script_gate_report = script_gate_report
-                gate_payload = script_gate_report.model_dump(mode="json")
-                await self._run_stage_idempotent(run_id, "script_quality_gate", gate_payload, 65)
-
-            elif run.request.input_mode == InputMode.JSON:
-                # JSON MODE: Developer supplied payload
-                run_repository.update_stage_status(
-                    run_id=run_id,
-                    stage_name="research_story",
-                    status=StageStatus.SKIPPED,
-                    error_code="SKIPPED_BY_INPUT_MODE",
-                )
-                payload = run.request.structured_payload or {}
-                if "plan_id" in payload and "scenes" in payload:
-                    # Direct EditorPlan supplied
-                    run_repository.update_stage_status(
-                        run_id=run_id,
-                        stage_name="script_generation",
-                        status=StageStatus.SKIPPED,
-                        error_code="SKIPPED_BY_INPUT_MODE",
-                    )
-                    run_repository.update_stage_status(
-                        run_id=run_id,
-                        stage_name="script_quality_gate",
-                        status=StageStatus.SKIPPED,
-                        error_code="SKIPPED_BY_INPUT_MODE",
-                    )
-                    editor_plan = EditorPlan.model_validate(payload)
-                    run.editor_plan = editor_plan
-                    run_repository.set_editor_plan(run_id, editor_plan)
-                else:
-                    # ScriptPlan supplied
-                    script_plan = ScriptPlan.model_validate(payload)
-                    run.script_plan = script_plan
-                    script_payload = script_plan.model_dump(mode="json")
-                    await self._run_stage_idempotent(run_id, "script_generation", script_payload, 60)
-
-                    # Script Quality Gate
-                    script_gate_report = script_quality_gate.evaluate(
-                        script_plan=script_plan,
-                        fact_pack=None,
-                        target_duration_sec=target_dur,
-                        run_id=run_id,
-                        enforce_retention=self._retention_policy_enabled(run),
-                    )
-                    run.script_gate_report = script_gate_report
-                    gate_payload = script_gate_report.model_dump(mode="json")
-                    await self._run_stage_idempotent(run_id, "script_quality_gate", gate_payload, 65)
-
+            from production.execution_intent import bind_execution_intent, execution_stages
+            if selected_stages is not None:
+                run = run.model_copy(deep=True)
+                selected_stages = bind_execution_intent(run, selected_stages)
+                run_repository.update(run)
             else:
-                # AUTO MODE (Default): Research -> Story -> Script -> Quality Gate
-                # 7. Research & Story (REAL)
-                source_transcripts = [scn.transcript for scn in analyzed_scenes if scn.transcript]
-                fact_pack = research_agent.generate_fact_pack(
-                    instruction=run.request.instruction,
-                    source_transcripts=source_transcripts,
+                selected_stages = execution_stages(run)
+            subject = current_scope().subject if current_scope() else None
+            with production_scope(run.organization_id, subject) if run.organization_id else nullcontext():
+                await self._execute_pipeline_scoped(run_id, selected_stages=selected_stages)
+        finally:
+            lock.release()
+
+    async def _execute_pipeline_scoped(self, run_id: str, selected_stages=None, *, repository=None, remote_handoff=None) -> None:
+        repository = repository if repository is not None else run_repository
+        accepted_revision = repository.get(run_id).review_revision
+        if repository.get(run_id).status in {ProductionRunStatus.APPROVED, ProductionRunStatus.CANCELLED}:
+            return
+        try:
+            for name in ORDERED_STAGES:
+                if selected_stages is not None and name not in selected_stages:
+                    continue
+                run = repository.get(run_id)
+                if not run or run.status == ProductionRunStatus.CANCELLED:
+                    return
+                await self._run_stage_idempotent(
+                    run_id, name, self._stage_input(run, name), STAGE_PROGRESS_MAP[name],
+                    repository=repository, remote_handoff=remote_handoff,
                 )
-                fmt_val = run.request.format.value if hasattr(run.request.format, "value") else str(run.request.format)
-                story_plan = story_planner.generate_story_plan(
-                    fact_pack=fact_pack,
-                    target_duration_sec=target_dur,
-                    tone="curiosity",
-                    format_type=fmt_val,
-                )
-                run.fact_pack = fact_pack
-                run.story_plan = story_plan
-                research_story_payload = {
-                    "fact_pack": fact_pack.model_dump(mode="json"),
-                    "story_plan": story_plan.model_dump(mode="json"),
-                }
-                await self._run_stage_idempotent(run_id, "research_story", research_story_payload, 55)
-
-                # 8. Script Generation (REAL)
-                enforce_retention = self._retention_policy_enabled(run)
-                script_plan = None
-                script_gate_report = None
-                editorial_feedback: List[str] = []
-                # Initial generation plus at most three rewrite attempts. Providers
-                # receive the same grounded plan; cloud providers may revise, while
-                # deterministic providers fail explicitly instead of leaking bad JSON.
-                for rewrite_attempt in range(4):
-                    script_plan = script_engine.generate_script_plan(
-                        story_plan=story_plan,
-                        fact_pack=fact_pack,
-                        language=run.request.language or "vi",
-                        editorial_feedback=editorial_feedback,
-                    )
-                    script_gate_report = script_quality_gate.evaluate(
-                        script_plan=script_plan,
-                        fact_pack=fact_pack,
-                        target_duration_sec=target_dur,
-                        run_id=run_id,
-                        enforce_retention=enforce_retention,
-                    )
-                    if script_gate_report.status != QualityStatus.FAIL or not enforce_retention:
-                        break
-                    editorial_feedback = [
-                        f"{violation.rule_id}: {violation.message}"
-                        for violation in script_gate_report.violations
-                        if violation.severity == "BLOCKER"
-                    ]
-                    logger.warning(
-                        "Retention validation failed for run %s (rewrite %d/3): %s",
-                        run_id,
-                        rewrite_attempt,
-                        [v.rule_id for v in script_gate_report.violations if v.severity == "BLOCKER"],
-                    )
-
-                run.script_plan = script_plan
-                script_payload = script_plan.model_dump(mode="json")
-                await self._run_stage_idempotent(run_id, "script_generation", script_payload, 60)
-
-                # 9. Script Quality Gate (REAL)
-                run.script_gate_report = script_gate_report
-                gate_payload = script_gate_report.model_dump(mode="json")
-                await self._run_stage_idempotent(run_id, "script_quality_gate", gate_payload, 65)
-
-            if run.script_plan and run.original_script_plan is None:
-                run.original_script_plan = run.script_plan.model_copy(deep=True)
-
-            run.editorial_learning_record = self._learning_record_from_gate(run)
-            if (
-                self._retention_policy_enabled(run)
-                and run.script_gate_report
-                and run.script_gate_report.status == QualityStatus.FAIL
-            ):
-                blocker_ids = [
-                    violation.rule_id
-                    for violation in run.script_gate_report.violations
-                    if violation.severity == "BLOCKER"
-                ]
-                run_repository.update(run)
-                raise ValueError(
-                    "SCRIPT_RETENTION_VALIDATION_FAILED_AFTER_3_REWRITES: "
-                    + ", ".join(blocker_ids)
-                )
-
-            # Save updated run with Phase 3 artifacts
-            run_repository.update(run)
-
-            # Auto-generate 3 AI Thumbnails grounded in ScriptPlan & Hook
-            if not run.thumbnail_urls and run.script_plan:
-                try:
-                    from production.thumbnail_generator import thumbnail_generator
-                    hook_text = run.script_plan.scenes[0].narration if run.script_plan.scenes else ""
-                    cat = "general"
-                    topic_str = (run.request.instruction or run.script_plan.title or "").lower()
-                    if any(k in topic_str for k in ["lịch sử", "chiến", "vua", "triều", "history", "cổ đại"]):
-                        cat = "history"
-                    elif any(k in topic_str for k in ["khoa học", "vũ trụ", "bí ẩn", "mystery", "science"]):
-                        cat = "mystery" if "bí ẩn" in topic_str else "science"
-                    elif any(k in topic_str for k in ["viral", "hot", "tin tức", "news", "trend"]):
-                        cat = "viral"
-
-                    thumb_urls = await asyncio.to_thread(
-                        thumbnail_generator.generate_thumbnails,
-                        title=run.script_plan.title,
-                        hook=hook_text,
-                        category=cat,
-                        run_id=run_id,
-                    )
-                    run.thumbnail_urls = thumb_urls
-                    if thumb_urls and not run.selected_thumbnail_url:
-                        run.selected_thumbnail_url = thumb_urls[0]
-                    run_repository.update(run)
-                    logger.info("Generated %d AI thumbnails for run %s", len(thumb_urls), run_id)
-                except Exception as th_err:
-                    logger.warning("Auto thumbnail generation failed for run %s: %s", run_id, th_err)
-
-            # 10. Visual Planning (REAL)
-            chan_prof = getattr(run.request, "channel_profile", None)
-            visual_plan = visual_planner.generate_visual_plan(
-                script_plan=run.script_plan,
-                story_plan=run.story_plan,
-                fact_pack=run.fact_pack,
-                channel_profile=chan_prof,
-                run_id=run_id,
-            )
-            run.visual_plan = visual_plan
-            vp_payload = visual_plan.model_dump(mode="json")
-            await self._run_stage_idempotent(run_id, "visual_planning", vp_payload, 70)
-
-            # 11. Asset Resolution (REAL)
-            asset_profile = chan_prof
-            if asset_profile is None and run.request.channel_profile_id:
-                from production.channel_profile import channel_profile_registry
-                asset_profile = channel_profile_registry.get_profile(run.request.channel_profile_id).model_dump(mode="json")
-            resolution_result = await asset_resolver.resolve_visual_plan(
-                visual_plan=visual_plan,
-                user_sources=run.request.sources,
-                channel_profile=asset_profile,
-                run_id=run_id,
-            )
-            run.resolved_assets = resolution_result
-            res_payload = resolution_result.model_dump(mode="json")
-            await self._run_stage_idempotent(run_id, "asset_resolution", res_payload, 75)
-
-            # Save updated run with Phase 4 artifacts
-            run_repository.update(run)
-
-            # 12a. Draft Editor Planning (Preliminary visual handoff with estimated speech durations)
-            draft_editor_plan = editor_planner.build_draft_editor_plan(
-                script_plan=run.script_plan,
-                visual_plan=run.visual_plan,
-                resolved_assets=run.resolved_assets,
-                run_id=run_id,
-            )
-            run.editor_plan = draft_editor_plan
-            run_repository.set_editor_plan(run_id, draft_editor_plan)
-            await self._run_stage_idempotent(run_id, "editor_planning", draft_editor_plan.model_dump(mode="json"), 80)
-
-            if any(not r.selected_candidate or (r.selected_candidate.provider == 'graphic_fallback' and not r.selected_candidate.renderable)
-                   for r in resolution_result.resolutions):
-                raise ValueError('VISUAL_MEDIA_UNAVAILABLE: kiểm tra provider/preview và chọn visual trước khi render')
-
-            # 13. TTS & Timing (REAL - Canonical timing via ffprobe)
-            req_lang = (getattr(run.request, "language", "") or "vi").strip().lower()
-            default_voice = "en-US-ChristopherNeural" if req_lang.startswith("en") else "vi-VN-NamMinhNeural"
-            voice_code = (
-                getattr(run.request, "voice_code", None)
-                or getattr(run.request, "voice", None)
-                or (run.request.overrides.get("voice") if run.request.overrides else None)
-                or (run.request.overrides.get("voice_code") if run.request.overrides else None)
-                or default_voice
-            )
-            from worker.services.visionflow_tts import resolve_voice
-            resolved_voice = resolve_voice(voice_code, language=req_lang)
-            tts_results = await tts_service.synthesize_script(
-                scenes=run.script_plan.scenes,
-                voice_code=resolved_voice,
-                voice_rate=self._voice_rate_for_run(run),
-                run_id=run_id,
-            )
-            tts_providers = {item.provider for item in tts_results}
-            run.provider_execution["tts"] = "EDGE_LIVE" if tts_providers == {"edge_tts"} else "MOCK" if "deterministic_mock" in tts_providers else ",".join(sorted(tts_providers))
-            tts_payload = {
-                "scene_count": len(tts_results),
-                "scenes": [
-                    {
-                        "scene_id": r.scene_id,
-                        "duration_sec": r.actual_duration_seconds,
-                        "file_path": r.audio_file_path,
-                    }
-                    for r in tts_results
-                ],
-                "total_duration_sec": round(sum(r.actual_duration_seconds for r in tts_results), 3),
-            }
-            await self._run_stage_idempotent(run_id, "tts_timing", tts_payload, 88)
-
-            # 12b. Final Editor Planning (REAL - Grounded in canonical actual TTS durations)
-            final_editor_plan = editor_planner.build_final_editor_plan(
-                script_plan=run.script_plan,
-                resolved_assets=run.resolved_assets,
-                tts_results=tts_results,
-                visual_plan=run.visual_plan,
-                run_id=run_id,
-            )
-            run.editor_plan = final_editor_plan
-            run_repository.set_editor_plan(run_id, final_editor_plan)
-
-            # 14. Timeline Compose (REAL - Deterministic OpenCut Multi-Track Timeline)
-            timeline_project = editor_planner.export_opencut_timeline(
-                editor_plan=final_editor_plan,
-                project_name=run.script_plan.title if run.script_plan else "VisionFlow Master Project",
-            )
-            await self._run_stage_idempotent(run_id, "timeline_compose", timeline_project, 94)
-
-            # Real Render Handoff
-            from production.remote_render import remote_render_enabled, enqueue_remote_render
-            if remote_render_enabled():
-                try:
-                    await asyncio.to_thread(enqueue_remote_render, run)
-                except Exception as remote_error:
-                    logger.exception("Remote render handoff failed for run %s: %s", run_id, remote_error)
-                    err_msg = "REMOTE_RENDER_INPUT_NOT_PORTABLE" if "REMOTE_RENDER_INPUT_NOT_PORTABLE" in str(remote_error) else "REMOTE_RENDER_HANDOFF_UNAVAILABLE"
-                    run_repository.update_status(run_id=run_id, status=ProductionRunStatus.RENDER_FAILED,
-                                                 error_message=err_msg)
-                return
-            run.status = ProductionRunStatus.RENDERING
-            try:
-                render_artifact = render_handoff.render(final_editor_plan, run_id=run_id)
-                run.render_artifact = render_artifact
-                run.output_video_url = render_artifact.output_path_ref
-                run_repository.update(run)
-            except Exception as r_err:
-                logger.error("Render handoff failed for run %s: %s", run_id, r_err)
-                run_repository.update_status(
-                    run_id=run_id,
-                    status=ProductionRunStatus.RENDER_FAILED,
-                    error_message=f"Video render failed: {r_err}",
-                )
-                return
-
-            # 15. Final QC (REAL - 6-Axis Post-Render QC & Auto-Fix)
-            quality_report = quality_orchestrator.run_post_render_qc(run, render_artifact)
-            run.provider_execution.update({
-                "research": getattr(run.fact_pack, "research_mode", "NOT_RECORDED"),
-                "story_script": "LOCAL" if run.script_plan else "NOT_RECORDED",
-                "embedding": "LOCAL_SEMANTIC",
-                "visual_planner": getattr(run.visual_plan, "planner_mode", "NOT_RECORDED"),
-                "asset_retrieval": ",".join(sorted({item.selected_candidate.provider for item in run.resolved_assets.resolutions if item.selected_candidate})) if run.resolved_assets else "NOT_RECORDED",
-                "render": "LOCAL_DIRECT",
-                "semantic_qc": "METADATA_ONLY",
-            })
-            # A completed, unblocked render requires explicit UI/operator action.
-            if run.status == ProductionRunStatus.READY:
-                run.status = ProductionRunStatus.HUMAN_REVIEW_PENDING
-            run_repository.set_quality_report(run_id, quality_report)
-            run_repository.update(run)
-            qc_payload = quality_report.model_dump(mode="json")
-            await self._run_stage_idempotent(run_id, "final_qc", qc_payload, 100)
-
-            # Update final run status
-            run_repository.update_status(
-                run_id=run_id,
-                status=run.status,
-                current_stage="completed",
-                progress_pct=100,
-            )
-
-
+                run = repository.get(run_id)
+                if name == "render_handoff":
+                    stage = next(s for s in run.stages if s.stage_name == name)
+                    if stage.output_json and stage.output_json.get('remote_job_id'):
+                        return  # Remote completion owns final QC, even on a replay.
+            run = repository.get(run_id).model_copy(deep=True)
+            run.current_stage, run.progress_pct = "completed", 100
+            run.error_message = None
+            repository.update(run)
         except asyncio.CancelledError:
-            run_repository.update_status(
-                run_id=run_id,
-                status=ProductionRunStatus.CANCELLED,
-                error_message="Pipeline execution cancelled",
-            )
-        except Exception as e:
-            run_repository.update_status(
-                run_id=run_id,
-                status=ProductionRunStatus.FAILED,
-                error_message=str(e),
-            )
+            raise
+        except Exception as error:
+            if str(error) == 'STALE_STAGE_RESULT':
+                return  # A newer edit/worker receipt owns the state now.
+            run = repository.get(run_id)
+            if run and run.review_revision == accepted_revision and run.status not in (ProductionRunStatus.FAILED, ProductionRunStatus.CANCELLED):
+                failed = run.model_copy(deep=True)
+                failed.status, failed.error_message = ProductionRunStatus.FAILED, str(error)
+                repository.update(failed)
+            logger.warning("Production pipeline failed for %s (%s)", run_id, type(error).__name__)
 
     async def _generate_editor_plan(self, run: ProductionRun) -> EditorPlan:
         """Constructs draft EditorPlan structure grounded in canonical ScriptPlan and resolved assets."""
@@ -1028,6 +848,7 @@ class ProductionOrchestrator:
         scoped_visual_plan.intents = [v for v in scoped_visual_plan.intents
             if (not scene_id or v.scene_id == scene_id) and (v.scene_id, v.shot_order) not in locked_keys]
         self.invalidate_for_change(run_id, "visuals_changed")
+        run = run_repository.get(run_id)
 
         chan_prof = getattr(run.request, "channel_profile", None)
         if chan_prof is None and run.request.channel_profile_id:
@@ -1100,6 +921,7 @@ class ProductionOrchestrator:
             raise ValueError(f"Run {run_id} does not have required plans for voice regeneration")
 
         self.invalidate_for_change(run_id, "voice_changed")
+        run = run_repository.get(run_id)
 
         req_lang = (getattr(run.request, "language", "") or "vi").strip().lower()
         default_voice = "en-US-ChristopherNeural" if req_lang.startswith("en") else "vi-VN-NamMinhNeural"

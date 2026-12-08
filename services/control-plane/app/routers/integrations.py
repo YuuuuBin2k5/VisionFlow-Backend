@@ -10,13 +10,20 @@ from urllib.parse import urlencode
 import requests
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field, SecretStr
+from sqlalchemy import DateTime, String, cast, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.application.advance_workflow import AdvanceWorkflow, AdvanceWorkflowCommand, WorkflowStateConflict
 from app.application.authorize_organization import AuthorizeOrganization
 from app.application.youtube_access_token import YouTubeAccessTokenRefresher
+from app.application.youtube_publication_verification import (
+    YOUTUBE_PROCESSING, YOUTUBE_PROCESSING_FAILED, YouTubePublicationUnverified, verify_youtube_publication,
+)
+from app.application.youtube_upload_session import (
+    UPLOAD_SESSION_EXPIRED, UPLOAD_SESSION_STEP, YouTubeUploadSessionExpired,
+    query_upload_video_id, validate_upload_session_url,
+)
 from app.core.config import ConfigurationError
 from app.core.oidc import VerifiedIdentity
 from app.core.publisher_oauth_state import issue_state, verify_state
@@ -59,12 +66,26 @@ class PublisherConnectionResponse(BaseModel):
 class YouTubePublishManifest(BaseModel): workflow_run_id: uuid.UUID; publisher_connection_id: uuid.UUID; title: str; description: str; tags: list[str] = []; hashtags: list[str] = []; pinned_comment: str | None = None; metadata_sources: dict[str, str] = {}; artifact_download_url: str; artifact_expires_in_seconds: int; artifact_byte_size: int; artifact_checksum_sha256: str; access_token: str; access_token_expires_in_seconds: int; scheduled_at_iso: str | None = None; publish_at_iso: str | None = None
 class CompleteYouTubePublishRequest(BaseModel): organization_id: uuid.UUID; publisher_connection_id: uuid.UUID; video_id: str; video_url: str
 class FailYouTubePublishRequest(BaseModel): organization_id: uuid.UUID; publisher_connection_id: uuid.UUID; failure_code: str
-class ClaimPublicationAttemptRequest(BaseModel): organization_id: uuid.UUID
+class ClaimPublicationAttemptRequest(BaseModel):
+    organization_id: uuid.UUID
+    supports_resume: bool = False
 class MarkPublicationAttemptUploadingRequest(BaseModel): organization_id: uuid.UUID; publisher_connection_id: uuid.UUID; lease_token: str
-class YouTubePublicationAttemptManifest(YouTubePublishManifest): publication_attempt_id: uuid.UUID; attempt_number: int; lease_token: str
+class YouTubePublicationAttemptManifest(YouTubePublishManifest):
+    publication_attempt_id: uuid.UUID
+    attempt_number: int
+    lease_token: str
+    requires_upload_session_receipt: bool = False
+    resume_upload_session_url: str | None = Field(default=None, repr=False)
+class SaveYouTubeUploadSessionRequest(MarkPublicationAttemptUploadingRequest): session_url: SecretStr
 class CompletePublicationAttemptRequest(BaseModel): organization_id: uuid.UUID; publisher_connection_id: uuid.UUID; lease_token: str; video_id: str; video_url: str
 class FailPublicationAttemptRequest(BaseModel): organization_id: uuid.UUID; publisher_connection_id: uuid.UUID; lease_token: str; failure_code: str
 class FailPublicationAttemptTerminalRequest(BaseModel): organization_id: uuid.UUID; failure_code: str
+
+
+class ConfirmExpiredPublicationRequest(BaseModel):
+    organization_id: uuid.UUID
+    video_id: str = Field(pattern=r"^[A-Za-z0-9_-]{11}$")
+    evidence_note: str = Field(min_length=20, max_length=1000)
 
 class MultiPublishTarget(BaseModel):
     publisher_connection_id: uuid.UUID
@@ -253,6 +274,8 @@ def dispatch_multi_publish(
     )
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow run not found")
+    if (workflow.input_payload or {}).get("production_intake") is True:
+        raise HTTPException(409, "Use the Production publication command for this workflow.")
 
     project = session.get(VideoProject, workflow.project_id)
     video_title = (project.title if project else "Video")
@@ -441,6 +464,8 @@ def get_youtube_publish_manifest(workflow_run_id: uuid.UUID, organization_id: uu
         connection_id = payload.get("publisher_connection_id")
         if not isinstance(connection_id, str):
             raise LookupError()
+        if (workflow.input_payload or {}).get("production_intake") is True:
+            raise HTTPException(409, "Production requires a leased publication attempt.")
         return _issue_youtube_manifest(session, workflow, organization_id, uuid.UUID(connection_id))
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Publisher service identity is not authorized") from exc
@@ -467,23 +492,62 @@ def claim_youtube_publication_attempt(publication_attempt_id: uuid.UUID, request
             raise _AttemptAlreadyFinalized()
         if attempt.state == "claimed" and attempt.lease_expires_at is not None and attempt.lease_expires_at > now:
             raise _AttemptLeaseActive()
-        if attempt.state not in {"requested", "claimed"}:
-            raise _AttemptAlreadyFinalized()
         workflow = session.get(WorkflowRun, attempt.workflow_run_id)
+        production = workflow is not None and (workflow.input_payload or {}).get("production_intake") is True
+        resume_url = None
+        if attempt.state == "uploading":
+            if production and (attempt.external_video_id or attempt.failure_code in {UPLOAD_SESSION_EXPIRED, YOUTUBE_PROCESSING_FAILED}):
+                raise _AttemptReconciling()
+            if production:
+                receipt = session.scalar(select(WorkflowStep).where(
+                    WorkflowStep.workflow_run_id == workflow.id,
+                    WorkflowStep.step_key == f"{UPLOAD_SESSION_STEP}:{attempt.id}",
+                    WorkflowStep.state == "recorded",
+                ))
+                if receipt is not None:
+                    if not request.supports_resume or attempt.external_video_id or workflow.state != WorkflowState.PUBLISHING:
+                        raise _AttemptReconciling()
+                    if attempt.lease_expires_at and attempt.lease_expires_at > now:
+                        raise _AttemptLeaseActive()
+                    artifact = SqlAlchemyWorkflowProgressionRepository(session)._approved_artifact_payload(workflow)
+                    resume_url = _saved_youtube_upload_url(receipt, artifact)
+            if resume_url is None and (not production or (attempt.lease_expires_at and attempt.lease_expires_at > now)):
+                raise _AttemptLeaseActive()
+            # A previous publisher build could mark a Production attempt before
+            # saving its upload session. Both builds require the receipt before bytes.
+        elif attempt.state not in {"pending", "requested", "claimed"}:
+            raise _AttemptAlreadyFinalized()
         if workflow is None or workflow.state not in {WorkflowState.PUBLISHING.value, WorkflowState.FAILED.value}:
             raise LookupError()
-        attempt.state = "claimed"
+        from app.application.delegated_publication import require_delegation_for_transfer
+
+        if not require_delegation_for_transfer(
+            session, workflow, attempt, request.organization_id, transfer_started=resume_url is not None,
+        ):
+            if resume_url is not None:
+                raise _AttemptReconciling()
+            raise _AttemptAlreadyFinalized()
+        attempt.state = "uploading" if resume_url else "claimed"
         attempt.lease_token = secrets.token_hex(32)
         attempt.lease_expires_at = now + timedelta(minutes=2)
         manifest = _issue_youtube_manifest(session, workflow, request.organization_id, attempt.publisher_connection_id)
         session.commit()
-        return YouTubePublicationAttemptManifest(**manifest.model_dump(), publication_attempt_id=attempt.id, attempt_number=attempt.attempt_number, lease_token=attempt.lease_token)
+        return YouTubePublicationAttemptManifest(
+            **manifest.model_dump(), publication_attempt_id=attempt.id, attempt_number=attempt.attempt_number,
+            lease_token=attempt.lease_token,
+            requires_upload_session_receipt=production,
+            resume_upload_session_url=resume_url,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Publisher service identity is not authorized") from exc
     except _AttemptLeaseActive as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "PUBLICATION_ATTEMPT_LEASE_ACTIVE"}) from exc
+    except _AttemptReconciling as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "PUBLICATION_ATTEMPT_RECONCILING"}) from exc
     except _AttemptAlreadyFinalized as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "PUBLICATION_ATTEMPT_ALREADY_FINALIZED"}) from exc
+    except WorkflowStateConflict as exc:
+        raise HTTPException(422, "Delegated export verification failed") from exc
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Publication attempt not found") from exc
     except (ConfigurationError, OverlayUploadConfigurationError) as exc:
@@ -512,6 +576,305 @@ def mark_youtube_publication_attempt_uploading(publication_attempt_id: uuid.UUID
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "PUBLICATION_ATTEMPT_LEASE_INVALID"}) from exc
 
 
+@router.post("/youtube/publication-attempts/{publication_attempt_id}/upload-session", status_code=204)
+def save_youtube_upload_session(
+    publication_attempt_id: uuid.UUID, request: SaveYouTubeUploadSessionRequest,
+    identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
+):
+    try:
+        _require_publisher_identity(identity)
+        url = request.session_url.get_secret_value()
+        validate_upload_session_url(url)
+        attempt = _publication_attempt_for_update(session, publication_attempt_id, request.organization_id)
+        if not attempt or attempt.publisher_connection_id != request.publisher_connection_id:
+            raise LookupError()
+        workflow = session.get(WorkflowRun, attempt.workflow_run_id)
+        if not workflow or workflow.state != WorkflowState.PUBLISHING or workflow.input_payload.get("production_intake") is not True:
+            raise LookupError()
+        _require_attempt_lease(attempt, request.lease_token)
+        artifact = SqlAlchemyWorkflowProgressionRepository(session)._approved_artifact_payload(workflow)
+        cipher = PublisherTokenCipher.for_upload_sessions()
+        key = f"{UPLOAD_SESSION_STEP}:{attempt.id}"
+        step = session.scalar(select(WorkflowStep).where(
+            WorkflowStep.workflow_run_id == workflow.id, WorkflowStep.step_key == key,
+        ))
+        from app.application.delegated_publication import require_delegation_for_transfer
+
+        if not require_delegation_for_transfer(
+            session, workflow, attempt, request.organization_id, transfer_started=step is not None,
+        ):
+            raise HTTPException(409, "Publication delegation was revoked")
+        if step is not None:
+            if cipher.decrypt(step.output_payload["encrypted_url"]) != url:
+                raise HTTPException(409, "An upload session is already registered for this attempt")
+        else:
+            session.add(WorkflowStep(workflow_run_id=workflow.id, step_key=key, state="recorded", output_payload={
+                "encrypted_url": cipher.encrypt(url), "artifact_id": artifact["asset_id"],
+                "checksum": artifact["checksum_sha256"], "byte_size": artifact["byte_size"],
+            }))
+        attempt.state = "uploading"
+        attempt.lease_expires_at = datetime.now(UTC) + timedelta(minutes=15)
+        session.commit()
+    except PermissionError:
+        raise HTTPException(403, "Publisher service identity is not authorized") from None
+    except LookupError:
+        raise HTTPException(404, "Publication attempt not found") from None
+    except (_AttemptLeaseInvalid, WorkflowStateConflict):
+        raise HTTPException(409, "Publication session cannot be recorded") from None
+    except ConfigurationError:
+        raise HTTPException(503, "Upload session encryption is unavailable") from None
+    except ValueError:
+        raise HTTPException(422, "Invalid upload session") from None
+
+
+def _production_connection_token(session, attempt, organization_id):
+    connection = session.scalar(select(PublisherConnection).where(
+        PublisherConnection.id == attempt.publisher_connection_id,
+        PublisherConnection.organization_id == organization_id,
+        PublisherConnection.provider == "youtube", PublisherConnection.status == "active",
+    ))
+    if connection is None:
+        raise LookupError()
+    token = YouTubeAccessTokenRefresher(
+        requests, PublisherTokenCipher.from_env(), YouTubePublisherSettings.from_env(),
+    ).refresh(connection.encrypted_refresh_token)
+    return connection.provider_account_id, token.value
+
+
+def _verify_production_video(session, attempt, organization_id, video_id, *, credentials=None):
+    channel_id, token = credentials or _production_connection_token(session, attempt, organization_id)
+    evidence = verify_youtube_publication(
+        requests, access_token=token, video_id=video_id, channel_id=channel_id, privacy_status="unlisted",
+    )
+    return {
+        "verified_channel_id": evidence.channel_id, "verified_processing_status": evidence.processing_status,
+        "verified_privacy_status": evidence.privacy_status,
+    }
+
+
+def _finish_publication_attempt(session, attempt, workflow, organization_id, video_id, video_url, verified):
+    if workflow is not None and (workflow.input_payload or {}).get("production_intake") is True:
+        session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"youtube:{video_id}", 0))))
+        existing = session.scalar(select(PublicationAttempt.id).join(PublisherConnection).where(
+            PublisherConnection.provider == "youtube",
+            PublicationAttempt.state == "succeeded",
+            PublicationAttempt.external_video_id == video_id, PublicationAttempt.id != attempt.id,
+        ).limit(1))
+        if existing:
+            raise HTTPException(409, "YouTube video is already associated with another attempt.")
+    attempt.state = "succeeded"
+    attempt.external_video_id = video_id
+    attempt.external_url = video_url
+    attempt.failure_code = None
+    attempt.lease_token = None
+    attempt.lease_expires_at = None
+    if workflow is not None and workflow.state == WorkflowState.PUBLISHING.value:
+        AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session)).execute(
+            AdvanceWorkflowCommand(
+                organization_id=organization_id,
+                workflow_run_id=workflow.id,
+                expected_state=WorkflowState.PUBLISHING,
+                target_state=WorkflowState.PUBLISHED,
+                output_payload={"provider": "youtube", "publisher_connection_id": str(attempt.publisher_connection_id),
+                                "external_video_id": video_id, "external_url": video_url, **verified},
+                trace_id=uuid.uuid4().hex,
+            )
+        )
+    else:
+        session.commit()
+    return {"publication_attempt_id": str(attempt.id), "state": attempt.state, "external_url": video_url}
+
+
+@router.post("/youtube/publication-attempts/{publication_attempt_id}/confirm-expired")
+def confirm_expired_youtube_publication(
+    publication_attempt_id: uuid.UUID, request: ConfirmExpiredPublicationRequest,
+    identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
+) -> dict[str, str]:
+    try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE, identity.email,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Organization permission denied") from None
+    note = request.evidence_note.strip()
+    if len(note) < 20:
+        raise HTTPException(422, "Describe how the Studio video was matched to this export.")
+    attempt = _publication_attempt_for_update(session, publication_attempt_id, request.organization_id)
+    if attempt is None:
+        raise HTTPException(404, "Publication attempt not found.")
+    workflow = session.get(WorkflowRun, attempt.workflow_run_id)
+    if not workflow or workflow.input_payload.get("production_intake") is not True:
+        raise HTTPException(404, "Publication attempt not found.")
+    if attempt.state == "succeeded" and workflow.state == WorkflowState.PUBLISHED and attempt.external_video_id == request.video_id:
+        return {"publication_attempt_id": str(attempt.id), "state": attempt.state, "external_url": attempt.external_url}
+    if (workflow.state != WorkflowState.PUBLISHING or attempt.state != "uploading"
+            or attempt.failure_code != UPLOAD_SESSION_EXPIRED or attempt.external_video_id or attempt.lease_token):
+        raise HTTPException(409, "The publication does not have an expired upload awaiting reconciliation.")
+    step = session.scalar(select(WorkflowStep).where(
+        WorkflowStep.workflow_run_id == workflow.id,
+        WorkflowStep.step_key == f"{UPLOAD_SESSION_STEP}:{attempt.id}",
+        WorkflowStep.state == "expired",
+    ))
+    if step is None:
+        raise HTTPException(409, "The expired upload receipt is missing.")
+    try:
+        artifact = SqlAlchemyWorkflowProgressionRepository(session)._approved_artifact_payload(workflow)
+        _require_saved_upload_artifact(step, artifact)
+        verified = _verify_production_video(session, attempt, request.organization_id, request.video_id)
+    except (YouTubePublicationUnverified, LookupError, ValueError, RuntimeError, OSError):
+        raise HTTPException(409, "YouTube or the saved export could not confirm this reconciliation.") from None
+    return _finish_publication_attempt(
+        session, attempt, workflow, request.organization_id, request.video_id,
+        f"https://www.youtube.com/watch?v={request.video_id}",
+        {**verified, "reconciliation": {
+            "source": "operator_studio_match", "actor": identity.subject, "note": note,
+            "artifact_sha256": artifact["checksum_sha256"], "recorded_at": datetime.now(UTC).isoformat(),
+        }},
+    )
+
+
+def _require_saved_upload_artifact(step: WorkflowStep, artifact: dict) -> None:
+    receipt = step.output_payload
+    if (receipt.get("artifact_id"), receipt.get("checksum"), receipt.get("byte_size")) != (
+        artifact["asset_id"], artifact["checksum_sha256"], artifact["byte_size"],
+    ):
+        raise WorkflowStateConflict("Saved upload does not match the approved export")
+
+
+class RecheckYouTubeProcessingRequest(BaseModel):
+    organization_id: uuid.UUID
+
+
+@router.post("/youtube/publication-attempts/{publication_attempt_id}/recheck-processing")
+def recheck_youtube_processing(
+    publication_attempt_id: uuid.UUID, request: RecheckYouTubeProcessingRequest,
+    identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
+) -> dict[str, str]:
+    organization_id = request.organization_id
+    try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, organization_id, Permission.PUBLISH_EXECUTE, identity.email,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Organization permission denied") from None
+    attempt = _publication_attempt_for_update(session, publication_attempt_id, organization_id)
+    workflow = session.get(WorkflowRun, attempt.workflow_run_id) if attempt else None
+    if not workflow or workflow.input_payload.get("production_intake") is not True:
+        raise HTTPException(404, "Publication attempt not found.")
+    if attempt.state == "succeeded" and workflow.state == WorkflowState.PUBLISHED:
+        return {"publication_attempt_id": str(attempt.id), "state": attempt.state, "external_url": attempt.external_url}
+    if (workflow.state != WorkflowState.PUBLISHING or attempt.state != "uploading"
+            or attempt.failure_code != YOUTUBE_PROCESSING_FAILED or not attempt.external_video_id or attempt.lease_token):
+        raise HTTPException(409, "Publication is not awaiting a processing recheck.")
+    receipt = session.scalar(select(WorkflowStep).where(
+        WorkflowStep.workflow_run_id == workflow.id,
+        WorkflowStep.step_key == f"{UPLOAD_SESSION_STEP}:{attempt.id}", WorkflowStep.state == "recorded",
+    ))
+    if receipt is None:
+        raise HTTPException(409, "The saved upload receipt is missing.")
+    video_id = attempt.external_video_id
+    try:
+        artifact = SqlAlchemyWorkflowProgressionRepository(session)._approved_artifact_payload(workflow)
+        _require_saved_upload_artifact(receipt, artifact)
+        verified = _verify_production_video(session, attempt, organization_id, video_id)
+    except (YouTubePublicationUnverified, LookupError, ValueError, RuntimeError, OSError):
+        raise HTTPException(409, "YouTube has not confirmed successful processing for this upload.") from None
+    return _finish_publication_attempt(
+        session, attempt, workflow, organization_id, video_id, f"https://www.youtube.com/watch?v={video_id}",
+        {**verified, "reconciliation": {"source": "operator_processing_recheck", "actor": identity.subject,
+                                        "artifact_sha256": artifact["checksum_sha256"],
+                                        "recorded_at": datetime.now(UTC).isoformat()}},
+    )
+
+
+def _saved_youtube_upload_url(step: WorkflowStep, artifact: dict) -> str:
+    _require_saved_upload_artifact(step, artifact)
+    url = PublisherTokenCipher.for_upload_sessions().decrypt(step.output_payload["encrypted_url"])
+    validate_upload_session_url(url)
+    return url
+
+
+def reconcile_one_production_publication(session: Session) -> bool:
+    """Verify one saved video ID. This path has no upload side effect."""
+    now = datetime.now(UTC)
+    row = session.execute(
+        select(PublicationAttempt, WorkflowRun, VideoProject.organization_id, WorkflowStep)
+        .join(WorkflowRun, WorkflowRun.id == PublicationAttempt.workflow_run_id)
+        .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+        .outerjoin(WorkflowStep, (WorkflowStep.workflow_run_id == WorkflowRun.id) & (
+            WorkflowStep.step_key == literal(f"{UPLOAD_SESSION_STEP}:") + cast(PublicationAttempt.id, String)
+        ))
+        .where(
+            WorkflowRun.input_payload["production_intake"].astext == "true",
+            WorkflowRun.state == WorkflowState.PUBLISHING,
+            PublicationAttempt.state == "uploading",
+            or_(PublicationAttempt.failure_code.is_(None), PublicationAttempt.failure_code != YOUTUBE_PROCESSING_FAILED),
+            or_(
+                PublicationAttempt.failure_code.in_({"UPLOAD_RECONCILIATION_REQUIRED", YOUTUBE_PROCESSING})
+                & PublicationAttempt.external_video_id.is_not(None),
+                (WorkflowStep.state == "recorded") & or_(
+                    WorkflowStep.output_payload["next_probe_at"].astext.is_(None),
+                    cast(WorkflowStep.output_payload["next_probe_at"].astext, DateTime(timezone=True)) <= now,
+                ),
+            ),
+            or_(PublicationAttempt.lease_expires_at.is_(None), PublicationAttempt.lease_expires_at <= now),
+        )
+        .order_by(PublicationAttempt.updated_at, PublicationAttempt.id)
+        .limit(1)
+        .with_for_update(of=PublicationAttempt, skip_locked=True)
+    ).first()
+    if row is None:
+        return False
+    attempt, workflow, org_id, upload_session = row
+    video_id = attempt.external_video_id
+    try:
+        credentials = _production_connection_token(session, attempt, org_id)
+        if not video_id:
+            receipt = upload_session.output_payload
+            artifact = SqlAlchemyWorkflowProgressionRepository(session)._approved_artifact_payload(workflow)
+            video_id = query_upload_video_id(
+                requests, url=_saved_youtube_upload_url(upload_session, artifact),
+                access_token=credentials[1], byte_size=receipt["byte_size"],
+            )
+            attempt.external_video_id = video_id
+            attempt.external_url = f"https://www.youtube.com/watch?v={video_id}"
+        verified = _verify_production_video(session, attempt, org_id, video_id, credentials=credentials)
+    except YouTubeUploadSessionExpired:
+        upload_session.state = "expired"
+        attempt.lease_token = None
+        attempt.lease_expires_at = None
+        attempt.failure_code = UPLOAD_SESSION_EXPIRED
+        session.commit()
+        return True
+    except (YouTubePublicationUnverified, LookupError, ValueError, RuntimeError, OSError) as exc:
+        # Cooldown is per attempt; the upload worker cannot use this reservation.
+        attempt.lease_token = None
+        attempt.failure_code = exc.reason if isinstance(exc, YouTubePublicationUnverified) else "UPLOAD_RECONCILIATION_REQUIRED"
+        # Leave incomplete sessions available for the Redis worker to reclaim.
+        # A cooldown on this read-only poll is stored independently of its lease.
+        if upload_session is not None and not attempt.external_video_id:
+            upload_session.output_payload = {
+                **upload_session.output_payload, "next_probe_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+            }
+            attempt.lease_expires_at = None
+        else:
+            attempt.lease_expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        session.commit()
+        return True
+    try:
+        _finish_publication_attempt(
+            session, attempt, workflow, org_id, video_id, f"https://www.youtube.com/watch?v={video_id}", verified,
+        )
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            raise
+        attempt.failure_code = "UPLOAD_RECONCILIATION_REQUIRED"
+        attempt.lease_token = None
+        attempt.lease_expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        session.commit()
+    return True
+
+
 @router.post("/youtube/publication-attempts/{publication_attempt_id}/complete")
 def complete_youtube_publication_attempt(publication_attempt_id: uuid.UUID, request: CompletePublicationAttemptRequest, identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session)) -> dict[str, str]:
     try:
@@ -521,28 +884,30 @@ def complete_youtube_publication_attempt(publication_attempt_id: uuid.UUID, requ
         attempt = _publication_attempt_for_update(session, publication_attempt_id, request.organization_id)
         if attempt is None or attempt.publisher_connection_id != request.publisher_connection_id:
             raise LookupError()
-        _require_attempt_lease(attempt, request.lease_token)
-        attempt.state = "succeeded"
-        attempt.external_video_id = request.video_id
-        attempt.external_url = request.video_url
-        attempt.failure_code = None
-        attempt.lease_token = None
-        attempt.lease_expires_at = None
         workflow = session.get(WorkflowRun, attempt.workflow_run_id)
-        if workflow is not None and workflow.state == WorkflowState.PUBLISHING.value:
-            AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session)).execute(
-                AdvanceWorkflowCommand(
-                    organization_id=request.organization_id,
-                    workflow_run_id=workflow.id,
-                    expected_state=WorkflowState.PUBLISHING,
-                    target_state=WorkflowState.PUBLISHED,
-                    output_payload={"provider": "youtube", "publisher_connection_id": str(attempt.publisher_connection_id), "external_video_id": request.video_id, "external_url": request.video_url},
-                    trace_id=uuid.uuid4().hex,
-                )
-            )
-        else:
-            session.commit()
-        return {"publication_attempt_id": str(attempt.id), "state": attempt.state, "external_url": request.video_url}
+        _require_attempt_lease(attempt, request.lease_token)
+        verified = {}
+        if workflow is not None and (workflow.input_payload or {}).get("production_intake") is True:
+            if attempt.state != "uploading" or workflow.state != WorkflowState.PUBLISHING:
+                raise _AttemptLeaseInvalid()
+            if request.video_url != f"https://www.youtube.com/watch?v={request.video_id}":
+                raise ValueError("Video URL must match the YouTube video ID")
+            if attempt.external_video_id and attempt.external_video_id != request.video_id:
+                raise ValueError("Attempt already refers to another YouTube video")
+            try:
+                verified = _verify_production_video(session, attempt, request.organization_id, request.video_id)
+            except (YouTubePublicationUnverified, LookupError, RuntimeError, OSError) as exc:
+                attempt.external_video_id = request.video_id
+                attempt.external_url = request.video_url
+                attempt.failure_code = exc.reason if isinstance(exc, YouTubePublicationUnverified) else "UPLOAD_RECONCILIATION_REQUIRED"
+                if attempt.failure_code == YOUTUBE_PROCESSING_FAILED:
+                    attempt.lease_token = None
+                    attempt.lease_expires_at = None
+                session.commit()
+                raise HTTPException(409, detail={"code": "YOUTUBE_PUBLICATION_UNVERIFIED"}) from None
+        return _finish_publication_attempt(
+            session, attempt, workflow, request.organization_id, request.video_id, request.video_url, verified,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Publisher service identity is not authorized") from exc
     except LookupError as exc:
@@ -562,6 +927,13 @@ def fail_youtube_publication_attempt(publication_attempt_id: uuid.UUID, request:
         if attempt is None or attempt.publisher_connection_id != request.publisher_connection_id:
             raise LookupError()
         _require_attempt_lease(attempt, request.lease_token)
+        if attempt.state == "uploading":
+            workflow = session.get(WorkflowRun, attempt.workflow_run_id)
+            if workflow and (workflow.input_payload or {}).get("production_intake") is True:
+                if attempt.failure_code not in {YOUTUBE_PROCESSING, YOUTUBE_PROCESSING_FAILED}:
+                    attempt.failure_code = "UPLOAD_RECONCILIATION_REQUIRED"
+                session.commit()
+                return {"publication_attempt_id": str(attempt.id), "state": attempt.state}
         attempt.state = "failed"
         attempt.failure_code = request.failure_code
         attempt.lease_token = None
@@ -589,6 +961,13 @@ def fail_youtube_publication_attempt_terminal(publication_attempt_id: uuid.UUID,
             raise LookupError()
         if attempt.state == "succeeded":
             raise _AttemptAlreadyFinalized()
+        if attempt.state == "claimed" and attempt.lease_expires_at and attempt.lease_expires_at > datetime.now(UTC):
+            raise _AttemptLeaseActive()
+        if attempt.state == "uploading":
+            if attempt.failure_code not in {UPLOAD_SESSION_EXPIRED, YOUTUBE_PROCESSING, YOUTUBE_PROCESSING_FAILED}:
+                attempt.failure_code = "UPLOAD_RECONCILIATION_REQUIRED"
+            session.commit()
+            return {"publication_attempt_id": str(attempt.id), "state": attempt.state}
         attempt.state = "failed"
         attempt.failure_code = request.failure_code
         attempt.lease_token = None
@@ -601,6 +980,8 @@ def fail_youtube_publication_attempt_terminal(publication_attempt_id: uuid.UUID,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Publication attempt not found") from exc
     except _AttemptAlreadyFinalized as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "PUBLICATION_ATTEMPT_ALREADY_FINALIZED"}) from exc
+    except _AttemptLeaseActive as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "PUBLICATION_ATTEMPT_LEASE_ACTIVE"}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Publisher failure result is invalid") from exc
 
@@ -610,6 +991,11 @@ def complete_youtube_publish(workflow_run_id: uuid.UUID, request: CompleteYouTub
     """Persist an external YouTube result through the canonical state transition."""
     try:
         _require_publisher_identity(identity)
+        workflow = session.scalar(select(WorkflowRun).join(VideoProject).where(
+            WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id,
+        ))
+        if workflow and (workflow.input_payload or {}).get("production_intake") is True:
+            raise HTTPException(409, "Production requires a leased publication attempt.")
         if not request.video_id.strip() or not request.video_url.startswith("https://www.youtube.com/watch?v="):
             raise ValueError("YouTube result is invalid")
         publish = session.scalar(select(WorkflowStep).where(WorkflowStep.workflow_run_id == workflow_run_id, WorkflowStep.step_key == "publish"))
@@ -635,6 +1021,11 @@ def fail_youtube_publish(workflow_run_id: uuid.UUID, request: FailYouTubePublish
     """Record terminal publisher failure without exposing provider error details."""
     try:
         _require_publisher_identity(identity)
+        workflow = session.scalar(select(WorkflowRun).join(VideoProject).where(
+            WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id,
+        ))
+        if workflow and (workflow.input_payload or {}).get("production_intake") is True:
+            raise HTTPException(409, "Production requires a leased publication attempt.")
         if not request.failure_code.isupper() or len(request.failure_code) > 96:
             raise ValueError()
         publish = session.scalar(select(WorkflowStep).where(WorkflowStep.workflow_run_id == workflow_run_id, WorkflowStep.step_key == "publish"))
@@ -658,6 +1049,10 @@ class _AttemptLeaseActive(Exception):
 
 
 class _AttemptAlreadyFinalized(Exception):
+    pass
+
+
+class _AttemptReconciling(Exception):
     pass
 
 
@@ -710,17 +1105,21 @@ def _transition_initial_attempt_failure(session: Session, attempt: PublicationAt
 
 
 def _issue_youtube_manifest(session: Session, workflow: WorkflowRun, organization_id: uuid.UUID, publisher_connection_id: uuid.UUID) -> YouTubePublishManifest:
+    from app.application.delegated_publication import delegated_publication_step
+
+    delegated = delegated_publication_step(session, workflow) if workflow.input_payload.get("publication_delegate") else None
     approval = session.scalar(
         select(PublishApproval).where(
             PublishApproval.workflow_run_id == workflow.id,
             PublishApproval.decision == "approved",
         )
     )
-    if approval is None:
+    if approval is None and delegated is None:
         raise LookupError()
+    export_id = approval.export_asset_id if approval else uuid.UUID(delegated.output_payload["artifact_id"])
     artifact = session.scalar(
         select(MediaAsset).where(
-            MediaAsset.id == approval.export_asset_id,
+            MediaAsset.id == export_id,
             MediaAsset.organization_id == organization_id,
             MediaAsset.workflow_run_id == workflow.id,
             MediaAsset.media_kind == "final_export",
@@ -739,6 +1138,16 @@ def _issue_youtube_manifest(session: Session, workflow: WorkflowRun, organizatio
     project = session.get(VideoProject, workflow.project_id)
     if connection is None or project is None:
         raise LookupError()
+    if delegated is not None:
+        preview = PrivateObjectPreviewIssuer.from_env().issue_final_export(workflow_run_id=workflow.id, object_key=artifact.object_key)
+        token = YouTubeAccessTokenRefresher(requests, PublisherTokenCipher.from_env(), YouTubePublisherSettings.from_env()).refresh(connection.encrypted_refresh_token)
+        return YouTubePublishManifest(
+            workflow_run_id=workflow.id, publisher_connection_id=connection.id,
+            **delegated.output_payload["metadata"],
+            artifact_download_url=preview.download_url, artifact_expires_in_seconds=preview.expires_in_seconds,
+            artifact_byte_size=artifact.byte_size, artifact_checksum_sha256=artifact.checksum_sha256,
+            access_token=token.value, access_token_expires_in_seconds=token.expires_in_seconds,
+        )
     # Resolve canonical metadata before invoking any legacy fallback generator.
     script_narration = ""
     intel_step = session.scalar(

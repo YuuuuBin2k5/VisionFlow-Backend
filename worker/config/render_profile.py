@@ -7,6 +7,8 @@ giữa máy tính cá nhân (Local Windows) và GitHub Actions CI/CD Runner (Ubu
 import os
 import sys
 import shutil
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -59,24 +61,69 @@ def resolve_ffmpeg_exe() -> str:
     # 3. Fallback theo hệ điều hành
     return "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
 
-def resolve_ffprobe_exe() -> str:
-    """Tự động tìm đường dẫn FFprobe hoạt động 100% trên cả Windows và Linux"""
-    # 1. Kiểm tra trong PATH hệ thống
-    ffprobe_in_path = shutil.which("ffprobe")
-    if ffprobe_in_path:
-        return f'"{ffprobe_in_path}"' if " " in ffprobe_in_path else ffprobe_in_path
+@lru_cache(maxsize=32)
+def _ffprobe_works(path: str, modified_ns: int, size: int) -> bool:
+    """Cache validation by file identity, so replacement binaries are rechecked."""
+    try:
+        result = subprocess.run(
+            [path, "-version"], capture_output=True, text=True,
+            timeout=3, check=False,
+        )
+        return result.returncode == 0 and result.stdout.lstrip().startswith("ffprobe version ")
+    except (OSError, subprocess.SubprocessError):
+        return False
 
-    # 2. Kiểm tra bên cạnh ffmpeg trong imageio_ffmpeg
+
+def _validated_ffprobe(candidate: str) -> str | None:
+    path = Path(candidate.strip('"')).expanduser()
+    try:
+        stat = path.stat()
+        resolved = str(path.resolve())
+        if path.is_file() and _ffprobe_works(resolved, stat.st_mtime_ns, stat.st_size):
+            return f'"{resolved}"' if " " in resolved else resolved
+    except OSError:
+        pass
+    return None
+
+
+def resolve_ffprobe_exe() -> str:
+    """Select a working FFmpeg ffprobe, not an unrelated executable on PATH.
+
+    A configured override is authoritative: invalid configuration fails rather
+    than silently selecting a different binary. No downloads occur at runtime.
+    """
+    configured = os.getenv("VISIONFLOW_FFPROBE_PATH")
+    if configured:
+        validated = _validated_ffprobe(configured)
+        if validated:
+            return validated
+        raise RuntimeError("VISIONFLOW_FFPROBE_PATH must point to a working FFmpeg ffprobe binary")
+
+    tool_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+    candidates = []
+    # Workspace-managed tools are optional, never downloaded by the application.
+    workspace = Path(__file__).resolve().parents[3]
+    candidates.append(str(workspace / ".tools" / "ffmpeg" / tool_name))
     try:
         import imageio_ffmpeg
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        ffprobe_exe = str(Path(ffmpeg_exe).parent / ("ffprobe.exe" if sys.platform == "win32" else "ffprobe"))
-        if os.path.exists(ffprobe_exe):
-            return f'"{ffprobe_exe}"' if " " in ffprobe_exe else ffprobe_exe
+        candidates.append(str(Path(imageio_ffmpeg.get_ffmpeg_exe()).parent / tool_name))
     except Exception:
         pass
-
-    return "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+    # Examine every PATH entry; a broken first launcher must not mask a valid
+    # installation later in PATH. Skip empty entries (implicit current directory).
+    for directory in os.get_exec_path():
+        if directory.strip():
+            found = shutil.which("ffprobe", path=directory.strip('"'))
+            if found:
+                candidates.append(found)
+    for candidate in dict.fromkeys(candidates):
+        validated = _validated_ffprobe(candidate)
+        if validated:
+            return validated
+    raise RuntimeError(
+        "FFPROBE_UNAVAILABLE: Install FFmpeg ffprobe or set VISIONFLOW_FFPROBE_PATH; "
+        "no working binary was found."
+    )
 
 def build_unified_ffmpeg_args(
     input_path: str,

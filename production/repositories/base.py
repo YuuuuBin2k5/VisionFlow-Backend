@@ -59,3 +59,8 @@ class ProductionRunRepositoryInterface(Protocol):
 
     def update(self, run: ProductionRun) -> ProductionRun:
         ...
+
+    def update_stage_result(self, run: ProductionRun, stage_name: str,
+                            expected_revision: int, attempt_id: str) -> ProductionRun:
+        """Compare owner/revision/attempt and persist an operation result."""
+        ...

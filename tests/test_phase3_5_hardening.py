@@ -83,11 +83,11 @@ def test_research_provenance_web_grounded():
     provider = WebGroundedResearchProvider()
     pack = provider.extract_fact_pack("Tìm hiểu về kiến trúc nhà rông Tây Nguyên")
 
-    assert pack.research_mode == "WEB_SEARCH"
-    assert pack.external_verification_performed is True
-    assert pack.provider == "web_grounded"
+    assert pack.research_mode == "SOURCE_EXTRACTION"
+    assert pack.external_verification_performed is False
+    assert pack.provider == "web_grounded_input_only"
     for ev in pack.evidence_items:
-        assert ev.source_kind == "WEB_SCRAPE"
+        assert ev.source_kind in ("USER_PROMPT", "SOURCE_DOCUMENT")
 
 
 # ===========================================================================

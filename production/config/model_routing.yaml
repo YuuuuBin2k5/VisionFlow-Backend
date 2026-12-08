@@ -1,5 +1,12 @@
 version: 1
 
+# Explicit requested IDs, verified against official docs on 2026-12-03.
+# Access, cost and workload quality still require a bounded tenant pilot.
+gemini:
+  text_model: gemini-3.8-flash
+  vision_model: gemini-3.8-flash
+  max_output_tokens: 8192
+
 # Logical model aliases and provider bindings
 scene_embedding:
   primary:
@@ -55,4 +62,5 @@ policies:
   batch_scene_vision: true
   max_keyframes_per_scene_default: 3
   full_video_vision_default: false
-  use_local_embedding_first: true
+  # The component primary.provider controls selection. Missing credentials or
+  # failed cloud calls use the explicitly recorded lexical fallback.

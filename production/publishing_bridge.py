@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from pathlib import Path
 
 from production.contracts import (
     ProductionRun,
@@ -21,6 +22,8 @@ from production.contracts import (
     RenderArtifact,
 )
 from production.repositories.run_repository import run_repository
+from production.review_policy import require_current_operator_approval
+from production.remote_manifest import sha256_file
 
 logger = logging.getLogger("visionflow.production.publishing_bridge")
 
@@ -40,6 +43,8 @@ class PublicationRequest:
     schedule_time: Optional[datetime] = None
     override_auto_publish: bool = False
     provider_mode: ProviderMode = ProviderMode.SIMULATION
+    expected_revision: Optional[int] = None
+    expected_artifact_sha256: Optional[str] = None
 
 
 @dataclass
@@ -83,9 +88,16 @@ class PublishingBridge:
         """
         Validates safety invariants and initiates publication.
         """
-        target_run = run or run_repository.get(request.run_id)
+        if run is not None and run.id != request.run_id:
+            raise PublishingSafetyError('Publication request and run identity do not match')
+        from production.remote_render import remote_render_enabled, load_remote_run
+        # A stale cache/passed object cannot authorize a cancelled remote run.
+        target_run = (load_remote_run(request.run_id) if remote_render_enabled()
+                      else run or run_repository.get(request.run_id))
         if not target_run:
             raise PublishingSafetyError(f"Cannot publish nonexistent run: {request.run_id}")
+        if target_run.id != request.run_id:
+            raise PublishingSafetyError("Publication request and run identity do not match")
 
         # Invariant 1: Check for QC Blockers or failure statuses
         blocking_statuses = {
@@ -103,7 +115,9 @@ class PublishingBridge:
             )
 
         # Invariant 2: Operator approval required (unless explicit override)
-        if target_run.status != ProductionRunStatus.APPROVED and not request.override_auto_publish:
+        if request.override_auto_publish:
+            raise PublishingSafetyError("Auto-publish override is unsupported; explicit operator approval is required")
+        if target_run.status != ProductionRunStatus.APPROVED:
             raise PublishingSafetyError(
                 f"Publishing blocked: Run {target_run.id} is not APPROVED by operator (Current: {target_run.status})"
             )
@@ -114,7 +128,22 @@ class PublishingBridge:
                 f"Publishing blocked: Run {target_run.id} has no valid rendered artifact"
             )
 
-        artifact_checksum = getattr(target_run.render_artifact, "checksum_sha256", None) or target_run.render_artifact.run_id
+        try:
+            require_current_operator_approval(target_run)
+        except ValueError as exc:
+            raise PublishingSafetyError(str(exc)) from exc
+        artifact_checksum = target_run.render_artifact.checksum_sha256
+        if request.expected_revision is not None and request.expected_revision != target_run.review_revision:
+            raise PublishingSafetyError("STALE_PUBLISH: Revision changed after review; refresh and re-approve before publishing")
+        if request.expected_artifact_sha256 is not None and request.expected_artifact_sha256.strip().lower() != (artifact_checksum or "").lower():
+            raise PublishingSafetyError("STALE_PUBLISH: Video checksum changed after review; refresh and re-approve before publishing")
+        local_file = target_run.render_artifact.internal_file_path
+        if local_file:
+            try:
+                if sha256_file(Path(local_file)) != artifact_checksum:
+                    raise PublishingSafetyError("ARTIFACT_CHANGED: Artifact bytes no longer match the approved checksum")
+            except OSError as exc:
+                raise PublishingSafetyError("ARTIFACT_UNAVAILABLE: Approved artifact cannot be read") from exc
         idempotency_key = self.compute_idempotency_key(artifact_checksum, request.platform, request.channel_id)
 
         # Invariant 4: Check if already published with this exact idempotency key

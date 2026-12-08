@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -650,7 +650,7 @@ class ShotPlan(BaseModel):
     transition: Optional[str] = None                     # legacy alias
     transition_duration_sec: float = 0.0
     motion_effect: Optional[str] = None                  # e.g. ken_burns_zoom_in, static_hold
-    match_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    match_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     is_locked: bool = False
     is_graphic_fallback: bool = False
     fallback_policy: Optional[ShortAssetFallbackPolicy] = None
@@ -1105,10 +1105,14 @@ class ProductionStageRun(BaseModel):
     run_id: str
     stage_name: str
     status: StageStatus = StageStatus.PENDING
-    execution_mode: str = "STUB"  # REAL, STUB, CACHED
+    execution_mode: str = "NOT_RUN"  # NOT_RUN, REAL, CACHED; not a quality verdict
     is_cached: bool = False
     input_hash: Optional[str] = None
     output_version: Optional[str] = None
+    output_hash: Optional[str] = None
+    attempt_id: Optional[str] = None
+    result_status: Optional[ProductionRunStatus] = None
+    provider_events: List[Dict[str, Any]] = Field(default_factory=list)
     model_name: Optional[str] = None
     duration_ms: Optional[int] = None
     cost_usd: float = 0.0
@@ -1125,21 +1129,26 @@ class ProviderRoutingRecord(BaseModel):
     fallback_used: bool = False
     fallback_reason: Optional[str] = None
     latency_ms: int = 0
-    cost_usd: float = 0.0
+    cost_usd: Optional[float] = None
+    cost_basis: str = 'UNMEASURED'
     retry_count: int = 0
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class CostTelemetry(BaseModel):
-    total_cost_usd: float = 0.0
-    cost_per_video: float = 0.0
-    cost_per_output_minute: float = 0.0
-    llm_cost_usd: float = 0.0
-    vlm_cost_usd: float = 0.0
-    embedding_cost_usd: float = 0.0
-    tts_cost_usd: float = 0.0
-    stock_api_cost_usd: float = 0.0
-    render_compute_seconds: float = 0.0
+    accounting_basis: str = 'UNMEASURED'
+    known_cost_estimate_usd: Optional[float] = None
+    priced_call_count: int = 0
+    recorded_call_count: int = 0
+    total_cost_usd: Optional[float] = None
+    cost_per_video: Optional[float] = None
+    cost_per_output_minute: Optional[float] = None
+    llm_cost_usd: Optional[float] = None
+    vlm_cost_usd: Optional[float] = None
+    embedding_cost_usd: Optional[float] = None
+    tts_cost_usd: Optional[float] = None
+    stock_api_cost_usd: Optional[float] = None
+    render_compute_seconds: Optional[float] = None
     llm_tokens_prompt: int = 0
     llm_tokens_completion: int = 0
     tts_characters: int = 0
@@ -1233,7 +1242,7 @@ class ChannelProfileRecommendation(BaseModel):
 
 
 class HumanReviewRecord(BaseModel):
-    review_id: str = Field(default_factory=lambda: f"rev_{int(datetime.now(timezone.utc).timestamp())}")
+    review_id: str = Field(default_factory=lambda: f"rev_{uuid.uuid4().hex}")
     run_id: str
     reviewer: str
     reviewer_id: Optional[str] = None
@@ -1241,6 +1250,11 @@ class HumanReviewRecord(BaseModel):
     submitted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     client_source: Optional[str] = None
     session_id: Optional[str] = None
+    subject_sha256: Optional[str] = None
+    artifact_sha256: Optional[str] = None
+    review_revision: Optional[int] = None
+    quality_report_id: Optional[str] = None
+    acknowledged_incomplete_axes: List[str] = Field(default_factory=list)
     ratings: Optional[HumanReviewRatings] = None
     notes: Optional[str] = None
     changed_scenes: List[int] = Field(default_factory=list)
@@ -1251,8 +1265,17 @@ class HumanReviewRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class ProductionExecutionIntent(BaseModel):
+    revision: int = Field(ge=0)
+    stages: List[str]
+    input_sha256: str
+    actor_id: Optional[str] = None
+
+
 class ProductionRun(BaseModel):
+    organization_id: Optional[str] = None
     review_revision: int = Field(default=0, ge=0)
+    execution_intent: Optional[ProductionExecutionIntent] = None
     id: str
     video_project_id: Optional[str] = None
     channel_profile_id: Optional[str] = None
@@ -1286,6 +1309,8 @@ class ProductionRun(BaseModel):
     script_diff_ground_truth: Optional[ScriptDiffGroundTruth] = None
     human_review: Optional[HumanReviewRecord] = None
     publication_status: PublicationStatus = PublicationStatus.NOT_APPROVED
+    youtube_publication: Optional[Dict[str, Any]] = None
+    dispatch_wait_reason: Optional[Literal["REMOTE_RENDER_CONFIGURATION_REQUIRED"]] = None
     cost_telemetry: Optional[CostTelemetry] = None
     latency_telemetry: Optional[LatencyTelemetry] = None
     provider_execution: Dict[str, str] = Field(default_factory=dict)
@@ -1313,7 +1338,10 @@ class ProductionRun(BaseModel):
         """True only when recorded applicable providers are neither mock nor fixtures."""
         if not self.provider_execution:
             return False
-        invalid = {"MOCK", "SIMULATION", "FIXTURE", "LEXICAL_FALLBACK", "GENERIC_FALLBACK", "METADATA_ONLY"}
+        required = {'research', 'story_script', 'embedding', 'visual_planner', 'asset_retrieval', 'render', 'semantic_qc', 'tts'}
+        if not required.issubset(self.provider_execution):
+            return False
+        invalid = {"MOCK", "SIMULATION", "FIXTURE", "LEXICAL_FALLBACK", "GENERIC_FALLBACK", "METADATA_ONLY", "NOT_EVALUATED", "NOT_RECORDED"}
         return not any(str(mode).upper() in invalid for mode in self.provider_execution.values())
 
     @property

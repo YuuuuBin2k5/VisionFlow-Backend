@@ -364,16 +364,12 @@ def resolve_audio_asset_file(asset_ref: str, category: str = "bgm", work_dir: st
 
     # Tier 3: Cloudflare R2 via boto3
     try:
-        import boto3
-        s3 = boto3.client(
-            "s3",
-            endpoint_url="https://ec302240fdb8cad9ae6c9b685f14eeec.r2.cloudflarestorage.com",
-            aws_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "fd28f47a855e5f2097d5f8c24c50da70"),
-            aws_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "c329293210d831c0bdba01f2434d86dab3eb23ab0a73f9b67819b7c3069cc9c6"),
-        )
+        from worker.services.visionflow_object_storage import S3CompatibleObjectStorage, VisionFlowObjectStorageSettings
+
+        storage = S3CompatibleObjectStorage(VisionFlowObjectStorageSettings.from_env())
         r2_key = f"audio/{category}/{base_name}"
         dl_dest = os.path.join(work_dir, f"r2_{base_name}")
-        s3.download_file("vision-flow", r2_key, dl_dest)
+        storage.download_to(r2_key, dl_dest)
         if os.path.exists(dl_dest) and os.path.getsize(dl_dest) > 1000:
             return dl_dest
     except Exception:

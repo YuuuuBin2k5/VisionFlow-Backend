@@ -128,12 +128,45 @@ class CompositionSnapshotApiTests(unittest.TestCase):
         self.assertIn("unsupported effect", response.json()["detail"])
         repository.return_value.save.assert_not_called()
 
+    def test_save_maps_optimistic_concurrency_conflict_to_409(self) -> None:
+        from app.infrastructure.composition_repository import CompositionConflict
+
+        with patch("app.routers.workflows.AuthorizeOrganization"), patch(
+            "app.routers.workflows.SqlAlchemyCompositionRepository"
+        ) as repository:
+            repository.return_value.save.side_effect = CompositionConflict(
+                "Composition changed by another editor. Refresh and merge before saving."
+            )
+            response = self._client().put(
+                f"/api/v1/workflows/{self.workflow_run_id}/composition",
+                headers={"Authorization": "Bearer service-token"},
+                json=self._payload(expected_revision=1),
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertIn("changed by another editor", response.json()["detail"])
+
+    def test_save_denies_unauthorized_organization_with_403(self) -> None:
+        with patch("app.routers.workflows.AuthorizeOrganization") as authorize, patch(
+            "app.routers.workflows.SqlAlchemyCompositionRepository"
+        ) as repository:
+            authorize.return_value.require.side_effect = PermissionError("forbidden")
+            response = self._client().put(
+                f"/api/v1/workflows/{self.workflow_run_id}/composition",
+                headers={"Authorization": "Bearer service-token"},
+                json=self._payload(),
+            )
+
+        self.assertEqual(403, response.status_code)
+        repository.return_value.save.assert_not_called()
+
     def test_lock_maps_optimistic_concurrency_conflict_to_409(self) -> None:
         from app.infrastructure.composition_repository import CompositionConflict
 
         with patch("app.routers.workflows.AuthorizeOrganization"), patch(
             "app.routers.workflows.SqlAlchemyCompositionRepository"
         ) as repository:
+            repository.return_value.read.return_value = self._snapshot(state="draft", revision=2)
             repository.return_value.lock.side_effect = CompositionConflict("Composition changed by another editor.")
             response = self._client().post(
                 f"/api/v1/workflows/{self.workflow_run_id}/composition/lock",

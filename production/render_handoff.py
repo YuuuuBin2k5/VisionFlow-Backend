@@ -26,6 +26,7 @@ from production.contracts import (
     ShotPlan,
 )
 from production.editor_planner import editor_planner
+from production.remote_manifest import sha256_file
 from worker.config.render_profile import resolve_ffmpeg_exe, resolve_ffprobe_exe
 
 logger = logging.getLogger("visionflow.production.render_handoff")
@@ -148,7 +149,10 @@ class RenderHandoffEngine:
                 is_local_file = bool(sht_path and os.path.isfile(str(sht_path)))
 
                 if is_remote_url or is_local_file:
-                    video_sources.append({"file_path": str(sht_path), "duration": sht.duration_seconds})
+                    source = {"file_path": str(sht_path), "duration": sht.duration_seconds}
+                    if sht.resolved_asset:
+                        source["rights_receipt"] = sht.resolved_asset.provenance.get("rights_receipt")
+                    video_sources.append(source)
                 elif strict_inputs:
                     raise RenderHandoffError('REMOTE_RENDER_INPUT_NOT_PORTABLE: shot has no materialized visual')
                 elif is_gf or not sht_path or str(sht_path).startswith("/static/"):
@@ -221,6 +225,7 @@ class RenderHandoffEngine:
         output_path_ref = f"/api/v1/production/runs/{actual_run_id}/video"
 
         artifact = RenderArtifact(
+            checksum_sha256=sha256_file(output_path),
             run_id=actual_run_id,
             output_path_ref=output_path_ref,
             duration_seconds=round(probe_res.duration_seconds, 3),
@@ -248,7 +253,7 @@ class RenderHandoffEngine:
             str(video_path.resolve()),
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
             data = json.loads(res.stdout or "{}")
         except Exception as e:
             logger.warning("ffprobe parsing failed: %s", e)

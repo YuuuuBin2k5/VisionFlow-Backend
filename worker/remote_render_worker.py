@@ -162,6 +162,7 @@ class WorkerHttpClient:
         self.policy = policy or RetryPolicy(cooldown=config.rate_cooldown_seconds,
                                            cooldown_max=config.rate_cooldown_max_seconds)
         self._request_lock = threading.Lock()
+        self._failure_generation = 0
         self._heartbeat_lock = threading.Lock()
         self.metrics = {"requests": 0, "heartbeats": 0, "heartbeat_success": 0,
                         "claims": 0, "http_429": 0, "circuit_open": 0, "retry_scheduled": 0}
@@ -173,43 +174,56 @@ class WorkerHttpClient:
     def _request(self, method: str, path: str, payload: dict | None = None) -> Any:
         headers = {"Authorization": f"Bearer {self.config.worker_token}",
                    "X-VisionFlow-Worker-ID": self.config.worker_id, "User-Agent": "VisionFlow-RenderWorker/1.0"}
-        # Serializing admission AND I/O prevents simultaneous half-open probes,
-        # overlapping heartbeats and concurrent use of requests.Session.
+        # Keep half-open probes and non-thread-safe transports serialized.
         with self._request_lock:
             self.policy.admit()
+            completing = path.endswith("/complete")
+            alongside_heartbeat = completing and isinstance(self.session, httpx.Client) and self.policy.circuit == "CLOSED"
+            failure_generation = self._failure_generation
             response = None
             try:
                 self.metrics["requests"] += 1
                 if path == "/heartbeat": self.metrics["heartbeats"] += 1
                 if path == "/jobs/claim": self.metrics["claims"] += 1
                 options = {"timeout": (self.config.connect_timeout_seconds,
-                           self.config.completion_timeout_seconds if path.endswith("/complete") else self.config.http_timeout_seconds),
+                           self.config.completion_timeout_seconds if completing else self.config.http_timeout_seconds),
                            "allow_redirects": False}
                 if isinstance(self.session, httpx.Client):
                     options = {"timeout": httpx.Timeout(connect=self.config.connect_timeout_seconds,
-                               read=self.config.completion_timeout_seconds if path.endswith("/complete") else self.config.http_timeout_seconds,
+                               read=self.config.completion_timeout_seconds if completing else self.config.http_timeout_seconds,
                                write=self.config.write_timeout_seconds, pool=self.config.connect_timeout_seconds),
                                "follow_redirects": False}
-                response = self.session.request(
-                    method, self.config.api_base_url + "/render-workers" + path,
-                    headers=headers, json=payload,
-                    **options,
-                )
+                if alongside_heartbeat:
+                    self._request_lock.release()
+                try:
+                    response = self.session.request(
+                        method, self.config.api_base_url + "/render-workers" + path,
+                        headers=headers, json=payload, **options,
+                    )
+                finally:
+                    if alongside_heartbeat:
+                        self._request_lock.acquire()
                 if not 200 <= response.status_code < 300:
                     raise classify(response)
                 result = None if response.status_code == 204 else response.json()
-                self.policy.success()
+                previous_deadline = self.policy.until
+                # A late completion response cannot clear a newer heartbeat failure.
+                if self._failure_generation == failure_generation:
+                    self.policy.success()
                 response_headers = {str(k).lower(): str(v) for k, v in getattr(response, "headers", {}).items()}
                 # A reset header alone does not mean a successful request exhausted quota.
                 exhausted = any(response_headers.get(k) == "0" for k in ("ratelimit-remaining", "x-ratelimit-remaining"))
-                self.policy.until = self.policy.clock() + retry_delay(response_headers if exhausted else {
-                    "retry-after": response_headers.get("retry-after", "")})
+                self.policy.until = max(previous_deadline, self.policy.clock() + retry_delay(
+                    response_headers if exhausted else {"retry-after": response_headers.get("retry-after", "")},
+                ))
                 if path == "/heartbeat": self.metrics["heartbeat_success"] += 1
                 return result
             except Exception as exc:
                 error = exc if isinstance(exc, ControlPlaneError) else ControlPlaneError("TRANSIENT_NETWORK")
                 before = self.policy.circuit
-                self.policy.failure(error)
+                self._failure_generation += 1
+                if self.policy.health != "AUTH_FAILED":
+                    self.policy.failure(error)
                 if error.retryable: self.metrics["retry_scheduled"] += 1
                 if error.status == 429: self.metrics["http_429"] += 1
                 if self.policy.circuit == "OPEN" and before != "OPEN": self.metrics["circuit_open"] += 1
@@ -500,7 +514,8 @@ class RemoteRenderWorker:
             completion["storage_ref"] = auth["storage_ref"]
             state["phase"] = "UPLOAD_PENDING"
             self._save_state(state)
-            self.client.upload(auth, output)
+            if state.get("replace_rejected_upload") or auth.get("uploaded_candidate") is not True:
+                self.client.upload(auth, output)
             state["upload_complete"] = True
         state["phase"] = "COMPLETION_PENDING"
         self._save_state(state)
@@ -508,6 +523,16 @@ class RemoteRenderWorker:
             result = self.client.complete_job(job, completion)
             if result.get("status") != "COMPLETED":
                 raise ControlPlaneError("TRANSIENT_NETWORK")
+        except ControlPlaneError as error:
+            if error.detail_code and not state.get("replace_rejected_upload"):
+                state["replace_rejected_upload"] = True
+                state["upload_complete"] = False
+                state["phase"] = "UPLOAD_PENDING"
+                self._save_state(state)
+                raise WorkerError("UPLOAD_RETRY_REQUIRED") from None
+            state["phase"] = "RECONCILIATION_REQUIRED" if error.detail_code else "COMPLETION_UNKNOWN"
+            self._save_state(state)
+            raise
         except Exception:
             state["phase"] = "COMPLETION_UNKNOWN"
             self._save_state(state)
@@ -565,7 +590,7 @@ class RemoteRenderWorker:
             try:
                 self.client.heartbeat(job)
             except ControlPlaneError as error:
-                if job and error.category == "JOB_REJECTED":
+                if job and error.category == "JOB_REJECTED" and not error.deferred:
                     self.lease_lost.set()
                 if error.category == "AUTH_FAILURE":
                     self.heartbeat_stopping.set()

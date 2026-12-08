@@ -1,8 +1,7 @@
 import json
-import os
 import re
 
-from worker.config import GEMINI_API_KEY
+from worker.services.guarded_text_provider import generate_guarded_text
 
 
 MOOD_SCENIC_FALLBACKS = {
@@ -28,37 +27,21 @@ class GeminiScenicDirectorService:
         mood: str,
     ) -> dict:
         fallback = self._fallback_plan(mood)
-        if not GEMINI_API_KEY:
-            return fallback
-
         try:
-            from google import genai
-
-            client = genai.Client(api_key=GEMINI_API_KEY)
             prompt = self._build_prompt(song_title, artist_name, caption_timeline, selected_viral_segment, mood)
-            errors = []
-            for model_name in self._candidate_models():
-                try:
-                    response = client.models.generate_content(model=model_name, contents=prompt)
-                    text = getattr(response, "text", "") or ""
-                    parsed = self._extract_json(text)
-                    keywords = parsed.get("scenic_keywords") or parsed.get("keywords") or []
-                    keywords = [str(item).strip() for item in keywords if str(item or "").strip()][:6]
-                    if not keywords:
-                        raise RuntimeError("empty scenic_keywords")
-                    return {
-                        "scenic_keywords": keywords,
-                        "visual_story": str(parsed.get("visual_story", "")).strip()[:500],
-                        "color_grade": str(parsed.get("color_grade", fallback["color_grade"])).strip() or fallback["color_grade"],
-                        "scenic_director_source": "gemini",
-                        "scenic_director_model": model_name,
-                    }
-                except Exception as exc:
-                    errors.append(f"{model_name}: {exc}")
-            fallback["scenic_director_error"] = " | ".join(errors)
-            return fallback
-        except Exception as exc:
-            fallback["scenic_director_error"] = str(exc)
+            text, model_name = generate_guarded_text(prompt, 'legacy_scenic_director')
+            parsed = self._extract_json(text)
+            keywords = parsed.get('scenic_keywords') or parsed.get('keywords') or []
+            keywords = [str(item).strip() for item in keywords if str(item or '').strip()][:6]
+            if not keywords:
+                raise ValueError('Empty scenic keywords')
+            return {'scenic_keywords': keywords,
+                'visual_story': str(parsed.get('visual_story', '')).strip()[:500],
+                'color_grade': str(parsed.get('color_grade', fallback['color_grade'])).strip() or fallback['color_grade'],
+                'scenic_director_source': 'gemini', 'scenic_director_model': model_name}
+        except Exception as error:
+            code = getattr(error, 'code', None)
+            fallback['scenic_director_error'] = code if isinstance(code, str) and code.startswith(('WORKER_', 'BUDGET_')) else 'SCENIC_PROVIDER_UNAVAILABLE'
             return fallback
 
     def _build_prompt(self, song_title: str, artist_name: str, caption_timeline: list, segment: dict, mood: str) -> str:
@@ -89,21 +72,6 @@ Rules:
 - Prefer landscapes, city ambience, rain, ocean, mountain, forest, road, sunset, night lights.
 - Do not mention real people or celebrities.
 """
-
-    def _candidate_models(self) -> list:
-        raw = [
-            os.environ.get("GEMINI_MODEL"),
-            os.environ.get("GEMINI_AUDIO_MODEL"),
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
-        ]
-        candidates = []
-        for model_name in raw:
-            if model_name and model_name not in candidates:
-                candidates.append(model_name)
-        return candidates
 
     def _extract_json(self, text: str) -> dict:
         match = re.search(r"\{[\s\S]*\}", text)

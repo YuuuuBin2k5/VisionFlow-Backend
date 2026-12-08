@@ -28,6 +28,12 @@ def clean_repo():
     return repo
 
 
+@pytest.fixture(autouse=True)
+def offline_orchestrator_case(request):
+    if request.node.name.startswith('test_orchestrator_phase3_stages_real_execution'):
+        request.getfixturevalue('offline_production_runtime')
+
+
 @pytest.mark.anyio
 async def test_orchestrator_phase3_stages_real_execution(clean_repo):
     orchestrator = ProductionOrchestrator()
@@ -41,13 +47,7 @@ async def test_orchestrator_phase3_stages_real_execution(clean_repo):
     req = AutoVideoRequest(
         request_id="req_test_01",
         instruction="Làm video ngắn khám phá kỹ thuật mộng gỗ Kigumi truyền thống",
-        sources=[
-            SourceInput(
-                source_id="src_mock_01",
-                url="tests/fixtures/sample_test_video.mp4",
-                rights_ack=True,
-            )
-        ],
+        sources=[],  # Source ingest has its own encoded-media/security tests.
         target_duration_sec=45.0,
         language="vi",
     )
@@ -60,7 +60,8 @@ async def test_orchestrator_phase3_stages_real_execution(clean_repo):
     # Fetch updated run
     updated_run = clean_repo.get(run.id)
     assert updated_run is not None
-    assert updated_run.status in (ProductionRunStatus.READY, ProductionRunStatus.TIMELINE_READY, ProductionRunStatus.FOUNDATION_READY)
+    assert updated_run.status == ProductionRunStatus.NEEDS_REVIEW, updated_run.error_message
+    assert updated_run.quality_report.score is None
     assert updated_run.progress_pct == 100
 
     # Verify Phase 3 artifacts exist on the run model
@@ -123,6 +124,7 @@ def test_orchestrator_script_changed_invalidation(clean_repo):
         "editor_planning",
         "tts_timing",
         "timeline_compose",
+        "render_handoff",
         "final_qc",
     ]
     assert invalidated == expected_invalidated

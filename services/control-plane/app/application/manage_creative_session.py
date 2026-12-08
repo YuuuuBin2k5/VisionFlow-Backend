@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.application.create_short_form import CreateShortFormCommand
@@ -201,8 +201,8 @@ class ManageCreativeSession:
     ) -> None:
         self._session_maker = session_maker
         self._adapter = provider_adapter
-        self._env_fallback_enabled = env_fallback_enabled
-        self._env_fallback_key = env_fallback_key
+        # Legacy constructor arguments remain accepted, but scoped sessions
+        # cannot inherit a platform/environment credential.
 
     def create_session(
         self,
@@ -615,10 +615,8 @@ class ManageCreativeSession:
 
             # Mark all previous accepted proposals in this session as superseded
             db_session.execute(
-                text(
-                    "UPDATE creative_proposals SET state = 'superseded' "
-                    "WHERE session_id = :sess_id AND state = 'accepted'"
-                ).bindparams(sess_id=session_id)
+                update(CreativeProposal).where(CreativeProposal.session_id == session_id,
+                    CreativeProposal.state == 'accepted').values(state='superseded')
             )
 
             # Mark target proposal as accepted
@@ -794,20 +792,24 @@ class ManageCreativeSession:
 
         # Run provider API call
         try:
-            assistant_msg, proposal_dict = self._adapter.generate_proposal(
-                prompt=user_message_text,
-                history=history,
-                creation_spec=creation_spec,
-                planner_prompt_template=planner_tmpl,
-                director_prompt_template=director_tmpl,
-                provider_credential_secret=secret,
-                model_name=model_name,
-            )
+            from production.tenant_scope import production_scope
+            from production.gemini_budget import provider_budget_execution
+            with production_scope(str(organization_id)), provider_budget_execution(
+                    str(session_id), expected_revision, 'creative_planning', str(turn_id)):
+                assistant_msg, proposal_dict = self._adapter.generate_proposal(
+                    prompt=user_message_text,
+                    history=history,
+                    creation_spec=creation_spec,
+                    planner_prompt_template=planner_tmpl,
+                    director_prompt_template=director_tmpl,
+                    provider_credential_secret=secret,
+                    model_name=model_name,
+                )
             # Update key usage in safe independent session
             self._update_credential_usage(credential_id, failure_code=None)
         except Exception as exc:
             # Update error code
-            failure_code = type(exc).__name__
+            failure_code = getattr(exc, "code", type(exc).__name__)
             self._update_credential_usage(credential_id, failure_code=failure_code)
 
             # Map exceptions
@@ -828,6 +830,9 @@ class ManageCreativeSession:
 
             # Mark turn as failed
             self._mark_turn_failed(turn_id, lease_token, failure_code)
+            from production.spend_policy import BudgetGateError
+            if isinstance(exc, BudgetGateError):
+                raise
             raise error_cls(f"Upstream planning generator error: {exc}") from exc
 
         # Step 3: Persist results in Transaction 2
@@ -1207,15 +1212,11 @@ class ManageCreativeSession:
                 try:
                     decrypted_secret = ProviderCredentialCipher.from_env().decrypt(c.secret_ciphertext)
                     # Resolve model name from credentials capabilities
-                    model = c.capabilities.get("model") if c.capabilities else "gemini-2.5-flash"
+                    from production.provider_routing import gemini_model
+                    model = (c.capabilities.get('model') if c.capabilities else None) or gemini_model('creative_planning')
                     return c.id, decrypted_secret, model
-                except Exception as exc:
-                    logger.error(f"Failed to decrypt credential {c.id}: {exc}")
-
-            # Safe Env Fallbacks resolution check
-            if self._env_fallback_enabled and self._env_fallback_key:
-                logger.info("Credentials vault empty. Falling back to env credential.")
-                return "env_fallback", self._env_fallback_key, "gemini-2.5-flash"
+                except Exception:
+                    logger.warning('Credential could not be resolved for organization %s', organization_id)
 
             raise ProviderUnavailable("No active provider key configuration details resolved.")
 

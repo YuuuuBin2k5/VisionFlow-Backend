@@ -1,0 +1,48 @@
+name: visionflow-asset-benchmark
+
+services:
+  benchmark:
+    build:
+      context: ../..
+      dockerfile: deploy/asset-benchmark/Dockerfile
+    image: visionflow-asset-benchmark:local
+    init: true
+    restart: "no"
+    read_only: true
+    environment:
+      BENCHMARK_RUN_ID: ${VISIONFLOW_BENCHMARK_RUN_ID:?set by scripts/run_asset_benchmark_local.ps1}
+      HF_HOME: /cache/huggingface
+      TORCH_HOME: /cache/torch
+      VISIONFLOW_USE_DEV_REPOSITORIES: "1"
+      VISIONFLOW_ASSET_CACHE_PATH: /cache/provider/asset_cache.json
+      VISIONFLOW_STOCK_CACHE_PATH: /cache/provider/stock_provider_cache.json
+      VISIONFLOW_PROVIDER_QUOTA_PATH: /reports/${VISIONFLOW_BENCHMARK_RUN_ID}/provider_quota.json
+    secrets:
+      - pexels_api_key
+      - pixabay_api_key
+    volumes:
+      - ../../reports/asset-phase19:/reports
+      - asset_benchmark_hf_cache:/cache/huggingface
+      - asset_benchmark_torch_cache:/cache/torch
+      - asset_benchmark_provider_cache:/cache/provider
+    tmpfs:
+      - /tmp:size=2g,mode=1777
+      # Development repository modules create these directories at import
+      # time. Keep the image/root filesystem read-only and isolate the writes.
+      - /workspace/production/.runs_storage:uid=10001,gid=10001,mode=0700
+      - /workspace/production/.sources_storage:uid=10001,gid=10001,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+secrets:
+  pexels_api_key:
+    file: ${VISIONFLOW_PEXELS_SECRET_FILE:?set by scripts/run_asset_benchmark_local.ps1}
+  pixabay_api_key:
+    file: ${VISIONFLOW_PIXABAY_SECRET_FILE:?set by scripts/run_asset_benchmark_local.ps1}
+
+volumes:
+  asset_benchmark_hf_cache:
+  asset_benchmark_torch_cache:
+  asset_benchmark_provider_cache:

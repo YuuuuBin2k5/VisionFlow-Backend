@@ -1,4 +1,7 @@
-"""Load ordered provider keys into the isolated render-worker process only."""
+"""Legacy non-LLM provider hydration for the isolated render worker.
+
+Text providers resolve credentials at their scoped, budgeted boundary instead.
+"""
 
 from __future__ import annotations
 
@@ -13,9 +16,6 @@ class ProviderCredentialGateway(Protocol):
 def hydrate_provider_environment(gateway: ProviderCredentialGateway) -> None:
     """Prefer Vault values while preserving legacy env fallback during migration."""
     mappings = {
-        "gemini": "GEMINI_API_KEYS",
-        "groq": "GROQ_API_KEY",
-        "openrouter": "OPENROUTER_API_KEY",
         "fal": "FAL_KEY",
         "together": "TOGETHER_API_KEY",
         "deepinfra": "DEEPINFRA_TOKEN",
@@ -32,9 +32,7 @@ def hydrate_provider_environment(gateway: ProviderCredentialGateway) -> None:
             secrets = [str(record["secret"]).strip() for record in records if str(record.get("secret", "")).strip()]
             if not secrets:
                 continue
-            # Gemini has native multi-key fallback. Other adapters consume the
-            # first ordered key until their provider-specific retry adapter lands.
-            os.environ[env_name] = ",".join(secrets) if provider == "gemini" else secrets[0]
+            os.environ[env_name] = secrets[0]
         except Exception as err:
             import logging
             logging.warning(f"Could not resolve Vault provider credentials for {provider}: {err}. Preserving existing environment variable fallback.")

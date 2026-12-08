@@ -37,6 +37,9 @@ from app.infrastructure.redis_stream_publisher import RedisStreamSettings  # noq
 
 def requeue_one(run: WorkflowRun, project: VideoProject, redis_client: Redis, stream: str, dry_run: bool) -> bool:
     """Push one QUEUED or STORYBOARDED workflow event back into Redis. Returns True on success."""
+    if (run.input_payload or {}).get("production_intake") is True:
+        print(f"  SKIP {run.id}: Production workflow uses its own dispatcher")
+        return False
     if not project.brief or not str(project.brief).strip():
         print(f"  SKIP {run.id}: brief is empty")
         return False

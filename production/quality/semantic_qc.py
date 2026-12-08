@@ -67,6 +67,7 @@ class SemanticQCEvaluator:
         total_shots = 0
         seen_assets: Dict[str, int] = {}
         mismatch_count = 0
+        missing_scores = 0
         # A VisualPlan contains one intent per *shot*, not one intent per scene.
         # Looking an intent up by the scene's list index misaligns every scene
         # after a multi-shot scene and produces misleading action warnings.
@@ -96,9 +97,11 @@ class SemanticQCEvaluator:
                         v_intent = intents_for_scene[0]
 
                 # Check match score
-                score = getattr(sh, "match_score", 1.0)
+                score = getattr(sh, "match_score", None)
                 if score is None:
-                    score = 1.0
+                    missing_scores += 1
+                    warnings.append(f"MATCH_NOT_EVALUATED: Shot '{sh.shot_id}' has no measured match metadata.")
+                    continue
                 if getattr(sh, "provider", "") == "graphic_fallback":
                     pass
                 elif score < 0.40:
@@ -157,7 +160,7 @@ class SemanticQCEvaluator:
         if duplicates:
             warnings.append(f"Repeated footage detected: Assets {duplicates} used more than 2 times across video.")
 
-        evidence.append(f"Visual Consistency: Evaluated {total_shots} shots across {len(editor_plan.scenes)} scenes.")
+        evidence.append(f"Visual metadata: {total_shots} shots inspected; {missing_scores} without measured match metadata.")
         if seen_assets:
             unique_ratio = len(seen_assets) / max(1, total_shots)
             evidence.append(f"Visual Diversity: {unique_ratio:.1%} unique asset coverage.")
@@ -165,6 +168,9 @@ class SemanticQCEvaluator:
         if blockers:
             status = QualityStatus.FAIL
             score = max(0.0, round(0.50 - len(blockers) * 0.20, 2))
+        elif missing_scores or not total_shots:
+            status = QualityStatus.NOT_EVALUATED
+            score = None
         elif warnings:
             status = QualityStatus.WARN
             score = max(0.70, round(1.0 - len(warnings) * 0.08, 2))
@@ -203,7 +209,7 @@ class SemanticQCEvaluator:
             if not is_ext_verified:
                 evidence.append(f"Provenance: Research mode is {res_mode} (not externally web-verified).")
             else:
-                evidence.append(f"Provenance: Research verified via web search/external evidence.")
+                evidence.append("Provenance: Provider reports external retrieval; source support has not been independently reviewed.")
 
         # 2. Unsupported Numeric / Absolute Claims Audit
         approved_claims: Dict[str, ClaimItem] = {}
@@ -218,7 +224,7 @@ class SemanticQCEvaluator:
             refs = getattr(scn, "fact_refs", []) or []
             total_claims_referenced += len(refs)
             for r in refs:
-                if approved_claims and r not in approved_claims:
+                if r not in approved_claims:
                     dangling_refs += 1
                     blockers.append(f"Scene '{scn.scene_id}' references unknown claim ID: {r}.")
 
@@ -230,25 +236,23 @@ class SemanticQCEvaluator:
                     is_backed = False
                     if fact_pack:
                         for clm in fact_pack.claims:
-                            if ab in clm.statement.lower():
+                            if ab in clm.claim.lower():
                                 is_backed = True
                                 break
                     if not is_backed:
                         blockers.append(f"Ungrounded absolute claim detected in Scene '{scn.scene_id}': '{ab}'.")
 
         evidence.append(
-            f"Factual Audit: Verified {total_claims_referenced} claim references across {len(script_plan.scenes)} scenes."
+            f"Structural audit: Checked {total_claims_referenced} claim references across {len(script_plan.scenes)} scenes; factual support not evaluated."
         )
 
         if blockers:
             status = QualityStatus.FAIL
             score = max(0.0, round(0.40 - len(blockers) * 0.20, 2))
-        elif warnings:
-            status = QualityStatus.WARN
-            score = max(0.75, round(1.0 - len(warnings) * 0.08, 2))
         else:
-            status = QualityStatus.PASS
-            score = 1.0
+            status = QualityStatus.NOT_EVALUATED
+            score = None
+            warnings.append("CONTENT_REVIEW_REQUIRED: Claim references do not establish factual correctness.")
 
         return QualityAxisReport(
             status=status,

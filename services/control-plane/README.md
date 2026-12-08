@@ -56,8 +56,16 @@ Run the relay as a separate Render worker process, using the same `DATABASE_URL`
 python scripts/relay_outbox.py --limit 50
 ```
 
-The production image includes `scripts/relay_outbox.py`. Configure the Render
-worker start command as `python scripts/relay_outbox.py --limit 50`; do not run
-this command inside the web-service process.
+The YouTube publisher consumes publication attempt events from the same
+Redis stream. The relay owns PostgreSQL access. The publisher worker uses
+Redis and the Control Plane service API. Run a relay pass before the
+publisher's bounded `consumer.py --once` command, or run both services
+continuously for shorter queue delays.
+
+For a continuous Render worker, use `python scripts/run_outbox_relay.py`
+from the Control Plane image. The free GitHub Actions runner uses the bounded
+command above before starting the publisher. Its repository schedule is
+`*/10 * * * *`. Check the actual run history to confirm that the scheduled
+jobs are active.
 
 The relay is at-least-once: a process crash after Redis accepts an event but before PostgreSQL records it may redeliver it. Worker consumers must persist and deduplicate the `event_id` field before starting a side effect.

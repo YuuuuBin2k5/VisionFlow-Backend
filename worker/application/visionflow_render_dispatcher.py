@@ -50,6 +50,8 @@ class VisionFlowRenderDispatcher:
         steps = context.get("steps")
         if not isinstance(intake, dict) or not isinstance(steps, dict):
             raise ValueError("execution context must include intake and steps objects")
+        if (intake.get("input_payload") or {}).get("production_intake") is True:
+            return None
 
         script = _required_script(steps.get("script"))
         scenes = _required_scenes(steps.get("storyboard"))

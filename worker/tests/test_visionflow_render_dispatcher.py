@@ -72,6 +72,14 @@ class VisionFlowRenderDispatcherTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual([], workflow.contracts)
 
+    def test_skips_production_workflow_even_if_storyboarded(self):
+        production = context()
+        production["intake"]["input_payload"]["production_intake"] = True
+        workflow = RenderWorkflow()
+        result = VisionFlowRenderDispatcher(ControlPlane(production), workflow).dispatch("run-1", trace_id="b" * 32)
+        self.assertIsNone(result)
+        self.assertEqual([], workflow.contracts)
+
     def test_rejects_missing_script_or_storyboard_before_render(self):
         bad_context = context()
         bad_context["steps"]["script"] = None

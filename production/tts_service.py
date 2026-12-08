@@ -55,7 +55,7 @@ def measure_audio_duration_ffprobe(file_path: Path | str) -> float:
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(path_obj.resolve()),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
         if result.returncode == 0 and result.stdout.strip():
             val = float(result.stdout.strip())
             if val > 0:
@@ -72,7 +72,7 @@ def measure_audio_duration_ffprobe(file_path: Path | str) -> float:
             "-of", "json",
             str(path_obj.resolve()),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
         if result.returncode == 0:
             payload = json.loads(result.stdout)
             format_dur = payload.get("format", {}).get("duration")

@@ -39,14 +39,16 @@ class AutomationPublicationProjectionTests(unittest.TestCase):
             error_message=None,
         )
         workflow = SimpleNamespace(
+            organization_id=uuid.uuid4(),
             state=workflow_state,
             failure_code="YOUTUBE_UPLOAD_FAILED" if workflow_state == "FAILED" else None,
             failure_detail="upload failed" if workflow_state == "FAILED" else None,
         )
-        batch = SimpleNamespace(id=uuid.uuid4(), state="RUNNING", approval_policy=approval_policy)
+        batch = SimpleNamespace(id=uuid.uuid4(), organization_id=workflow.organization_id,
+                                state="RUNNING", approval_policy=approval_policy)
         session = MagicMock()
         session.scalars.return_value = [job]
-        session.get.return_value = workflow
+        session.scalar.return_value = workflow
 
         projection = _reconcile(session, batch)[0]
         return projection, batch

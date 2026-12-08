@@ -7,9 +7,11 @@ Blocker Gates, Auto-Fix Loop, and State Transitions.
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from production.contracts import (
     AudioClipPlan,
@@ -113,6 +115,39 @@ class TestPhase6RenderQC(unittest.TestCase):
         self.assertIn(report.status, (QualityStatus.PASS, QualityStatus.WARN))
         self.assertGreater(self.artifact.file_size_bytes, 10_000)
         self.assertTrue(any("Output file verified" in e for e in report.evidence))
+
+    def test_failed_ffmpeg_checks_are_not_measured(self):
+        run = subprocess.run
+
+        def fail_diagnostics(command, **kwargs):
+            if command[0] != technical_qc.ffmpeg_bin:
+                return run(command, **kwargs)
+            self.assertTrue(kwargs["check"])
+            self.assertEqual(kwargs["timeout"], 30)
+            if "-vn" in command:
+                return subprocess.CompletedProcess(command, 0, "", "mean_volume: -20.0 dB")
+            self.assertIn("blackdetect", " ".join(command))
+            self.assertIn("freezedetect", " ".join(command))
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch("production.quality.technical_qc.subprocess.run", side_effect=fail_diagnostics):
+            report = technical_qc.evaluate(self.artifact, self.sample_plan)
+        self.assertEqual(report.status, QualityStatus.NOT_EVALUATED)
+        self.assertIsNone(report.score)
+        self.assertEqual(sum(w.startswith("TECHNICAL_CHECK_UNAVAILABLE:") for w in report.warnings), 2)
+        self.assertEqual(report.blockers, [])
+
+    def test_unplanned_freeze_through_end_of_video_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "freeze.mp4"
+            subprocess.run([
+                technical_qc.ffmpeg_bin, "-y", "-f", "lavfi", "-i", "testsrc2=s=360x640:r=30:d=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-vf", "tpad=stop_mode=clone:stop_duration=3", "-c:v", "libx264", "-c:a", "aac", str(path),
+            ], check=True, capture_output=True, timeout=30)
+            artifact = self.artifact.model_copy(update={"internal_file_path": str(path), "duration_seconds": 4})
+            report = technical_qc.evaluate(artifact)
+        self.assertTrue(any("Potential accidental frame freeze" in warning for warning in report.warnings))
 
     # 2. Technical QC: Stream & Codec Validation
     def test_technical_qc_streams_and_codecs(self):
@@ -355,9 +390,13 @@ class TestPhase6RenderQC(unittest.TestCase):
         self.assertIn("rights", report.axes)
         self.assertIn("story", report.axes)
 
-        # Run status transitions to READY if no blockers
+        # Absence of blockers is insufficient when required evidence is missing.
+        self.assertIn('story', report.details['incomplete_axes'])
+        self.assertIn('content', report.details['incomplete_axes'])
+        self.assertIsNone(report.score)
         if len(report.blockers) == 0:
-            self.assertEqual(run.status, ProductionRunStatus.READY)
+            self.assertEqual(run.status, ProductionRunStatus.NEEDS_REVIEW)
+            self.assertEqual(report.overall_status, QualityStatus.NOT_EVALUATED)
 
     # 13. Rights Blocker Overrides Composite Score
     def test_rights_blocker_overrides_score(self):

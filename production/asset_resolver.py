@@ -47,10 +47,16 @@ from production.repositories.source_repository import (
 )
 from production.visual_hasher import hamming_distance
 from production.embedding_service import VietnameseQueryTranslationBridge
+from production.provider_quota import record_provider_quota
 
 logger = logging.getLogger(__name__)
 
-CACHE_FILE_PATH = Path(__file__).resolve().parent / ".asset_cache.json"
+CACHE_FILE_PATH = Path(
+    os.getenv(
+        "VISIONFLOW_ASSET_CACHE_PATH",
+        str(Path(__file__).resolve().parent / ".asset_cache.json"),
+    )
+)
 
 # ---------------------------------------------------------------------------
 # Thematic HD Stock Library (Deterministic Offline & Fallback Catalog)
@@ -287,7 +293,11 @@ class TokenBucketRateLimiter:
 from production.credential_resolver import get_pexels_api_key
 
 
-class PexelsStockAdapter:
+from production.credential_resolver import ScopedProviderCredential
+
+
+class PexelsStockAdapter(ScopedProviderCredential):
+    credential_provider = "pexels"
     """
     Stock footage retrieval adapter for Pexels.
     Includes rate limiting, query coalescing, 429 exponential backoff,
@@ -296,7 +306,6 @@ class PexelsStockAdapter:
 
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or get_pexels_api_key() or ""
-        self.headers = {"Authorization": self.api_key} if self.api_key else {}
         self.rate_limiter = TokenBucketRateLimiter(rate=5.0, capacity=5.0)
         self._cache: Dict[str, List[Dict[str, Any]]] = {}
         self._in_flight: Dict[str, asyncio.Future] = {}
@@ -396,8 +405,9 @@ class PexelsStockAdapter:
                 loop = asyncio.get_running_loop()
                 response = await loop.run_in_executor(
                     None,
-                    lambda: requests.get(url, headers=self.headers, params=params, timeout=8),
+                    lambda: requests.get(url, headers={"Authorization": self.api_key}, params=params, timeout=8),
                 )
+                record_provider_quota("pexels", response.status_code, response.headers)
                 if response.status_code == 200:
                     data = response.json()
                     videos = data.get("videos", [])

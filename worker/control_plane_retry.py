@@ -10,13 +10,14 @@ from email.utils import parsedate_to_datetime
 
 
 class ControlPlaneError(RuntimeError):
-    def __init__(self, category, *, status=None, retry_after=0.0, cf_ray=None, deferred=False):
+    def __init__(self, category, *, status=None, retry_after=0.0, cf_ray=None, deferred=False, detail_code=None):
         super().__init__(category)
         self.code = self.category = category
         self.status = status
         self.retry_after = retry_after
         self.cf_ray = cf_ray
         self.deferred = deferred
+        self.detail_code = detail_code
         self.retryable = category in {
             "RATE_LIMITED", "EDGE_CHALLENGE", "TRANSIENT_NETWORK", "SERVER_UNAVAILABLE",
         }
@@ -66,7 +67,17 @@ def classify(response, wall_time=time.time):
         category = "PERMANENT_REQUEST_ERROR"
     ray = headers.get("cf-ray", "")
     ray = ray if re.fullmatch(r"[A-Za-z0-9-]{1,100}", ray) else None
-    return ControlPlaneError(category, status=status, retry_after=retry_delay(headers, wall_time), cf_ray=ray)
+    detail_code = None
+    if status == 422 and headers.get("content-type", "").startswith("application/json"):
+        try:
+            payload = response.json()
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            if isinstance(detail, str) and detail in {"OUTPUT_NOT_FOUND", "OUTPUT_SIZE_MISMATCH", "OUTPUT_CHECKSUM_MISMATCH"}:
+                detail_code = detail
+        except ValueError:
+            pass
+    return ControlPlaneError(category, status=status, retry_after=retry_delay(headers, wall_time), cf_ray=ray,
+                             detail_code=detail_code)
 
 
 class RetryPolicy:

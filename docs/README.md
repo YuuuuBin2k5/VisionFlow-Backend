@@ -1,5 +1,9 @@
 # 📚 VisionFlow Backend Engineering Documentation Hub
 
+## Bộ kiến thức chuẩn
+
+Bắt đầu tại [VisionFlow Architecture Handbook](../../docs/architecture/README.md): nghiệp vụ, kiến trúc mục tiêu, OOP/SOLID, workflow, nhiều kênh YouTube, Gemini, IDE và lộ trình triển khai. Các tài liệu cũ bên dưới giữ làm tham khảo; hiện trạng và mục tiêu được phân biệt trong handbook.
+
 Chào mừng bạn đến với trung tâm tài liệu kỹ thuật & kiến trúc mã nguồn chính thức của **VisionFlow Backend Core**.
 
 ---
@@ -31,3 +35,4 @@ Chào mừng bạn đến với trung tâm tài liệu kỹ thuật & kiến tr�
 
 ## 📁 Technical Assets
 - 📄 [`assets/ToiUuGiongDocAI.docx`](assets/ToiUuGiongDocAI.docx): Tệp tài liệu nghiên cứu giọng đọc AI & hiệu ứng phụ đề gốc.
+- 🖥️ [**Local Render Worker**](LOCAL_RENDER_WORKER.md): Chạy FFmpeg worker trên Windows, kết nối outbound tới backend đã deploy; không cần PostgreSQL/Tailscale cục bộ.

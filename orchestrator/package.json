@@ -10,6 +10,7 @@
     "dev": "nodemon src/main.ts",
     "youtube:oauth": "ts-node src/youtube_oauth_setup.ts",
     "typecheck": "tsc --noEmit",
+    "test:provider-boundary": "node --test --require ts-node/register tests/legacyProviderBoundary.test.cjs",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev --name init",
     "prisma:deploy": "prisma migrate deploy"

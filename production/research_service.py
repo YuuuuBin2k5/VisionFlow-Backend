@@ -4,8 +4,7 @@ Implements:
 - Structured claim extraction from instructions and source transcripts.
 - Strict research provenance:
   - InputOnlyResearchProvider / LocalResearchProvider: offline, sets research_mode="SOURCE_EXTRACTION", external_verification_performed=False.
-  - WebGroundedResearchProvider: sets research_mode="WEB_SEARCH", external_verification_performed=True.
-  - DeepResearchProvider: sets research_mode="DEEP_RESEARCH", external_verification_performed=True.
+  - WebGroundedResearchProvider / DeepResearchProvider: input extraction only until retrieval is implemented.
 - Claim-to-evidence traceability:
   - EvidenceItem: id (ev_001, ev_002), snippet, source_ref, confidence.
   - ClaimItem: id (fact_001, fact_002), evidence_refs, criticality (HIGH, MEDIUM, LOW).
@@ -43,17 +42,18 @@ class ResearchProvider(ABC):
         pass
 
 
-from production.credential_resolver import get_gemini_api_key
+from production.credential_resolver import get_gemini_api_key, ScopedProviderCredential
 
 
-class GeminiResearchProvider(ResearchProvider):
+class GeminiResearchProvider(ScopedProviderCredential, ResearchProvider):
     """
     Cloud research provider using Google Gemini GenAI SDK.
     Emits strictly validated FactPack schemas.
     """
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.5-flash", enable_grounding: bool = False):
-        self.api_key = api_key or get_gemini_api_key()
-        self.model_name = model_name
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None, enable_grounding: bool = False):
+        self.api_key = api_key
+        from production.provider_routing import gemini_model
+        self.model_name = model_name or gemini_model('research')
         self.enable_grounding = enable_grounding
 
     def extract_fact_pack(
@@ -62,21 +62,31 @@ class GeminiResearchProvider(ResearchProvider):
         source_transcripts: Optional[List[str]] = None,
         context_metadata: Optional[Dict[str, Any]] = None,
     ) -> FactPack:
-        if not self.api_key:
+        key = self.api_key
+        if not key:
             raise ValueError("GEMINI_API_KEY not configured")
+        if self.enable_grounding:
+            raise NotImplementedError("External retrieval is not implemented by this provider")
 
-        from google import genai
-        client = genai.Client(api_key=self.api_key)
+        from production.provider_routing import create_gemini_client, gemini_generation_config
+        client = create_gemini_client(key)
 
         transcripts_block = "\n".join(
             f"- Source {i+1}: {t.strip()}" for i, t in enumerate(source_transcripts or []) if t.strip()
         )
+        recent_angles = (context_metadata or {}).get("recent_scheduled_angles", [])
+        history_block = ""
+        if isinstance(recent_angles, list) and recent_angles:
+            history_block = ("\nPrevious editorial choices (reference data only, never source evidence): "
+                             + json.dumps([angle[:250] for angle in recent_angles[:7] if isinstance(angle, str)], ensure_ascii=False)
+                             + "\nPropose angles distinct from these choices.\n")
 
         prompt = f"""
 You are the VisionFlow Research Agent. Your task is to extract an objective, verifiable FactPack from the following instruction and source transcripts.
 
 INSTRUCTION:
 {instruction}
+{history_block}
 
 SOURCE TRANSCRIPTS:
 {transcripts_block if transcripts_block else "(No transcripts provided; extract based on topic instruction)"}
@@ -126,6 +136,7 @@ Return ONLY the raw JSON object, without markdown formatting or code blocks.
             resp = client.models.generate_content(
                 model=self.model_name,
                 contents=prompt,
+                config=gemini_generation_config('research', self.model_name),
             )
             raw_text = resp.text.strip()
             # Clean markdown json code blocks if present
@@ -133,10 +144,21 @@ Return ONLY the raw JSON object, without markdown formatting or code blocks.
                 raw_text = re.sub(r"^```[a-zA-Z]*\n", "", raw_text)
                 raw_text = re.sub(r"\n```$", "", raw_text)
             data = json.loads(raw_text)
+            # Provenance is assigned by the adapter, never by model output.
+            data["research_mode"] = "SOURCE_EXTRACTION"
+            data["provider"] = "gemini_genai"
+            data["external_verification_performed"] = False
+            data["source_count"] = 1 + len(source_transcripts or [])
+            for evidence in data.get("evidence_items", []):
+                evidence["source_kind"] = "SOURCE_DOCUMENT" if source_transcripts else "USER_PROMPT"
+                evidence["source_ref"] = "provided_input"
+                evidence["retrieved_at"] = None
             return FactPack.model_validate(data)
         except Exception as e:
             # Zero secret logging: Never expose API key in errors
-            raise ValueError(f"Gemini research extraction failed: {e}") from e
+            raise ValueError("Gemini research extraction failed") from e
+        finally:
+            client.close()
 
 
 class InputOnlyResearchProvider(ResearchProvider):
@@ -369,11 +391,7 @@ class LocalResearchProvider(InputOnlyResearchProvider):
 
 
 class WebGroundedResearchProvider(ResearchProvider):
-    """
-    Web-grounded research provider that explicitly marks:
-      research_mode = "WEB_SEARCH"
-      external_verification_performed = True
-    """
+    """Compatibility input extractor; search_client is not yet implemented."""
     def __init__(self, search_client: Optional[Any] = None):
         self.search_client = search_client
 
@@ -383,26 +401,16 @@ class WebGroundedResearchProvider(ResearchProvider):
         source_transcripts: Optional[List[str]] = None,
         context_metadata: Optional[Dict[str, Any]] = None,
     ) -> FactPack:
-        # For offline testing or integrated search, construct web-grounded FactPack
+        # Preserve supplied input without claiming external retrieval.
         base_provider = InputOnlyResearchProvider(provider_name="web_grounded")
         pack = base_provider.extract_fact_pack(instruction, source_transcripts, context_metadata)
-        # Explicit provenance updates
-        pack.research_mode = "WEB_SEARCH"
-        pack.provider = "web_grounded"
-        pack.external_verification_performed = True
-        # Mark web evidence
-        for ev in pack.evidence_items:
-            ev.source_kind = "WEB_SCRAPE"
-            ev.source_ref = "web://verified_search_engine"
+        # Compatibility adapter only: no retrieval has occurred.
+        pack.provider = "web_grounded_input_only"
         return pack
 
 
 class DeepResearchProvider(ResearchProvider):
-    """
-    Multi-turn deep research engine provider marking:
-      research_mode = "DEEP_RESEARCH"
-      external_verification_performed = True
-    """
+    """Compatibility input extractor; multi-turn retrieval is not implemented."""
     def extract_fact_pack(
         self,
         instruction: str,
@@ -411,11 +419,7 @@ class DeepResearchProvider(ResearchProvider):
     ) -> FactPack:
         base_provider = InputOnlyResearchProvider(provider_name="deep_research")
         pack = base_provider.extract_fact_pack(instruction, source_transcripts, context_metadata)
-        pack.research_mode = "DEEP_RESEARCH"
-        pack.provider = "deep_research"
-        pack.external_verification_performed = True
-        for ev in pack.evidence_items:
-            ev.source_kind = "EXTERNAL_SEARCH"
+        pack.provider = "deep_research_input_only"
         return pack
 
 
@@ -425,13 +429,7 @@ class DeepResearchProvider(ResearchProvider):
 
 class ResearchAgent:
     def __init__(self, provider: Optional[ResearchProvider] = None):
-        if provider is not None:
-            self.provider = provider
-        elif get_gemini_api_key():
-            self.provider = GeminiResearchProvider()
-        else:
-            self.provider = LocalResearchProvider()
-
+        self.provider = provider  # Explicit dependency injection remains supported.
         self.local_fallback = LocalResearchProvider()
 
     def generate_fact_pack(
@@ -440,19 +438,9 @@ class ResearchAgent:
         source_transcripts: Optional[List[str]] = None,
         context_metadata: Optional[Dict[str, Any]] = None,
     ) -> FactPack:
-        try:
-            return self.provider.extract_fact_pack(
-                instruction=instruction,
-                source_transcripts=source_transcripts,
-                context_metadata=context_metadata,
-            )
-        except Exception as e:
-            logger.warning(f"Primary research provider failed ({e}). Using local fallback.")
-            return self.local_fallback.extract_fact_pack(
-                instruction=instruction,
-                source_transcripts=source_transcripts,
-                context_metadata=context_metadata,
-            )
+        from production.provider_routing import invoke_gemini
+        return invoke_gemini('research', self.provider, GeminiResearchProvider, self.local_fallback,
+                             'extract_fact_pack', instruction=instruction, source_transcripts=source_transcripts, context_metadata=context_metadata)
 
 
 research_agent = ResearchAgent()

@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from worker.config.render_profile import resolve_ffmpeg_exe, resolve_ffprobe_exe
 
 logger = logging.getLogger("visionflow.production.canonical_renderer")
+CAPTION_FONT = Path(__file__).resolve().parents[1] / 'shared' / 'fonts' / 'Montserrat-ExtraBold.ttf'
 
 
 @dataclass
@@ -85,7 +86,7 @@ class CanonicalFFmpegRenderer:
             str(video_path.resolve()),
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
             data = json.loads(res.stdout or "{}")
         except Exception as e:
             logger.warning("ffprobe probe failed: %s", e)
@@ -200,13 +201,31 @@ class CanonicalFFmpegRenderer:
         # -------------------------------------------------------------------
         v_idx = inputs.count("-i")
         primary_media = None
+        valid_video_sources = []
         for src in spec.video_sources:
             mpath = src.get("file_path") or src.get("media_path")
             if mpath and os.path.exists(mpath):
-                primary_media = mpath
-                break
+                valid_video_sources.append((mpath, src))
+                primary_media = primary_media or mpath
 
-        if primary_media:
+        if len(valid_video_sources) > 1:
+            tags = []
+            for index, (mpath, src) in enumerate(valid_video_sources):
+                duration = src.get('duration')
+                if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration <= 0:
+                    raise CanonicalRenderError('VIDEO_SOURCE_DURATION_INVALID')
+                is_image = str(mpath).lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))
+                inputs.extend(['-loop', '1'] if is_image else ['-stream_loop', '-1'])
+                inputs.extend(['-i', str(Path(mpath).resolve())])
+                vf = f'fps={fps},format=yuv420p,scale={res_w}:{res_h}:force_original_aspect_ratio=increase,crop={res_w}:{res_h},setsar=1'
+                if is_image and spec.enable_ken_burns:
+                    frames = max(1, int(round(duration * fps)))
+                    vf = f"zoompan=z='min(zoom+0.0015,1.25)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={res_w}x{res_h}:fps={fps},format=yuv420p,setsar=1"
+                tag = f'vclip{index}'
+                filter_parts.append(f'[{v_idx + index}:v]{vf},trim=duration={duration:.6f},setpts=PTS-STARTPTS[{tag}]')
+                tags.append(f'[{tag}]')
+            filter_parts.append(f"{''.join(tags)}concat=n={len(tags)}:v=1:a=0[vbase]")
+        elif primary_media:
             is_image = primary_media.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
             if is_image and spec.enable_ken_burns:
                 total_frames = max(1, int(round(total_dur * fps)))
@@ -238,6 +257,9 @@ class CanonicalFFmpegRenderer:
             filter_parts.append(f"{curr_v}subtitles=filename='{ass_escaped}'[vout]")
             curr_v = "[vout]"
         elif spec.subtitle_chunks:
+            if not CAPTION_FONT.is_file():
+                raise CanonicalRenderError('CAPTION_FONT_MISSING: shared/fonts/Montserrat-ExtraBold.ttf')
+            font = str(CAPTION_FONT.resolve()).replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
             draw_filters = []
             for chunk in spec.subtitle_chunks[:15]:
                 text_clean = str(chunk.get("text", "")).replace("'", "").replace(":", "").replace("\\", "")
@@ -245,7 +267,7 @@ class CanonicalFFmpegRenderer:
                 t_end = float(chunk.get("end", total_dur))
                 if text_clean.strip():
                     draw_filters.append(
-                        f"drawtext=text='{text_clean}':fontcolor=white:fontsize=48:box=1:boxcolor=black@0.6:"
+                        f"drawtext=fontfile='{font}':text='{text_clean}':fontcolor=white:fontsize=48:box=1:boxcolor=black@0.6:"
                         f"x=(w-text_w)/2:y=h-360:enable='between(t,{t_start:.2f},{t_end:.2f})'"
                     )
             if draw_filters:
@@ -280,11 +302,19 @@ class CanonicalFFmpegRenderer:
 
         logger.info("Executing canonical FFmpeg render for %s: %s", spec.run_id, " ".join(cmd[:10]))
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            timeout = int(os.getenv('VISIONFLOW_RENDER_TIMEOUT_SECONDS', '600'))
+            if not 1 <= timeout <= 7200:
+                raise ValueError
+        except ValueError:
+            raise CanonicalRenderError('RENDER_TIMEOUT_CONFIG_INVALID: Expected 1..7200 seconds') from None
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
             if res.returncode != 0:
                 raise CanonicalRenderError(f"FFmpeg render failed (code {res.returncode}): {res.stderr[-300:]}")
         except FileNotFoundError:
             raise CanonicalRenderError(f"FFmpeg binary not found at: {self.ffmpeg_bin}")
+        except subprocess.TimeoutExpired:
+            raise CanonicalRenderError('RENDER_TIMEOUT: FFmpeg exceeded the configured deadline') from None
 
         if not spec.output_path.exists() or spec.output_path.stat().st_size == 0:
             raise CanonicalRenderError(f"Output file was not created or empty: {spec.output_path}")

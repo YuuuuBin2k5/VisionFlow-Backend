@@ -6,6 +6,7 @@ Ensures human ratings are authentic operator actions, completely isolated from A
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ from production.contracts import (
     SceneFeedbackItem,
 )
 from production.repositories.run_repository import run_repository
+from production.review_policy import approval_subject, incomplete_review_axes
 
 logger = logging.getLogger("visionflow.production.human_review")
 
@@ -43,6 +45,39 @@ class HumanReviewService:
         self.storage_dir = storage_dir or REVIEWS_DIR
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
+    @contextmanager
+    def _review_run(self, run_id):
+        from production.remote_render import remote_render_enabled
+        state = {"changed": True}
+        if remote_render_enabled():
+            from production.review_actions import SkipRunEdit, edit_run
+            try:
+                with edit_run(run_id, require_remote=True, synchronize_review=True) as run:
+                    yield run, state
+                    if not state["changed"]:
+                        raise SkipRunEdit()
+            except (ValueError, PermissionError) as exc:
+                raise HumanReviewError(str(exc)) from exc
+            if not state["changed"]:
+                return
+            # PostgreSQL is authoritative. A failed optional archive cannot undo
+            # a committed decision or make a retry approve another revision.
+            try:
+                self._persist_review(run.human_review)
+            except OSError:
+                logger.warning('Review archive unavailable for run %s; decision remains durable', run_id)
+        else:
+            with getattr(run_repository, '_write_lock', nullcontext()):
+                run = run_repository.get(run_id)
+                if not run:
+                    raise HumanReviewError(f'Production run not found: {run_id}')
+                run = run.model_copy(deep=True)
+                yield run, state
+                if not state["changed"]:
+                    return
+                self._persist_review(run.human_review)
+                run_repository.update(run)
+
     def submit_review(
         self,
         run_id: str,
@@ -55,6 +90,8 @@ class HumanReviewService:
         review_source: ReviewSource = ReviewSource.REAL_OPERATOR,
         client_source: Optional[str] = None,
         session_id: Optional[str] = None,
+        expected_revision: Optional[int] = None,
+        expected_artifact_sha256: Optional[str] = None,
     ) -> HumanReviewRecord:
         """
         Processes human operator review.
@@ -66,59 +103,117 @@ class HumanReviewService:
         if decision not in ("APPROVED", "CHANGES_REQUESTED"):
             raise HumanReviewError(f"Invalid review decision: {decision}. Must be APPROVED or CHANGES_REQUESTED")
 
-        run = run_repository.get(run_id)
-        if not run:
-            raise HumanReviewError(f"Production run not found: {run_id}")
+        with self._review_run(run_id) as (run, tx_state):
+            # Enforce expected revision/checksum before state checks so stale tabs
+            # always receive STALE_REVIEW instead of a misleading status error or
+            # accidental idempotent match against a newer video.
+            if expected_revision is not None and expected_revision != run.review_revision:
+                raise HumanReviewError("STALE_REVIEW: Revision changed; refresh before reviewing")
+            if expected_artifact_sha256 is not None:
+                actual_sha = (run.render_artifact.checksum_sha256 or "").lower() if run.render_artifact else ""
+                if not actual_sha or expected_artifact_sha256.strip().lower() != actual_sha:
+                    raise HumanReviewError("STALE_REVIEW: Artifact changed; refresh before reviewing")
 
-        # Check that video reached READY or HUMAN_REVIEW_PENDING before approval
-        allowed_prior_states = {
-            ProductionRunStatus.READY,
-            ProductionRunStatus.HUMAN_REVIEW_PENDING,
-            ProductionRunStatus.CHANGES_REQUESTED,
-            ProductionRunStatus.NEEDS_REVIEW,
-        }
-        if run.status not in allowed_prior_states:
-            raise HumanReviewError(f"Run {run_id} is in status {run.status}, cannot be approved prior to READY/REVIEW")
+            real_approval = decision == "APPROVED" and review_source == ReviewSource.REAL_OPERATOR
 
-        now = datetime.now(timezone.utc)
-        record = HumanReviewRecord(
-            run_id=run_id,
-            reviewer=reviewer.strip(),
-            reviewer_id=reviewer.strip(),
-            review_source=review_source,
-            submitted_at=now,
-            client_source=client_source,
-            session_id=session_id,
-            ratings=ratings,
-            decision=decision,
-            notes=notes,
-            changed_scenes=changed_scenes or [],
-            scene_feedback=scene_feedback or {},
-            is_operator_review=review_source == ReviewSource.REAL_OPERATOR,
-            approved_at=now if decision == "APPROVED" else None,
-            created_at=now,
-        )
+            # Idempotent retry for an already committed operator approval of the exact
+            # same revision, artifact checksum, and approval subject (e.g. lost HTTP response).
+            if real_approval and run.status == ProductionRunStatus.APPROVED:
+                try:
+                    current_subject = approval_subject(run)
+                except ValueError as exc:
+                    raise HumanReviewError(str(exc)) from exc
+                existing = run.human_review
+                if (
+                    existing is not None
+                    and existing.decision == "APPROVED"
+                    and existing.is_operator_review
+                    and existing.review_source == ReviewSource.REAL_OPERATOR
+                    and existing.approved_at is not None
+                    and existing.review_revision == run.review_revision
+                    and (existing.artifact_sha256 or "").lower() == (run.render_artifact.checksum_sha256 or "").lower()
+                    and existing.subject_sha256 == current_subject
+                ):
+                    tx_state["changed"] = False
+                    return existing
+                raise HumanReviewError("STALE_APPROVAL: Content or artifact changed after approval; refresh before reviewing")
 
-        # First-pass human approval tracking (attempt 1 without changes requested or manual intervention)
-        if review_source == ReviewSource.REAL_OPERATOR and run.first_pass_human_approval is None:
-            run.first_pass_human_approval = (
-                decision == "APPROVED"
-                and len(run.auto_fix_history) == 0
-                and len(run.manual_interventions) == 0
+            # Idempotent retry for an identical CHANGES_REQUESTED on the same revision/notes.
+            if (
+                decision == "CHANGES_REQUESTED"
+                and review_source == ReviewSource.REAL_OPERATOR
+                and run.status == ProductionRunStatus.CHANGES_REQUESTED
+                and run.human_review is not None
+                and run.human_review.decision == "CHANGES_REQUESTED"
+                and run.human_review.is_operator_review
+                and run.human_review.review_revision == run.review_revision
+                and run.human_review.reviewer == reviewer.strip()
+                and (run.human_review.notes or "").strip() == (notes or "").strip()
+            ):
+                tx_state["changed"] = False
+                return run.human_review
+
+            # Check that video reached READY or HUMAN_REVIEW_PENDING before approval
+            allowed_prior_states = {
+                ProductionRunStatus.READY,
+                ProductionRunStatus.HUMAN_REVIEW_PENDING,
+                ProductionRunStatus.CHANGES_REQUESTED,
+                ProductionRunStatus.NEEDS_REVIEW,
+            }
+            if run.status not in allowed_prior_states:
+                raise HumanReviewError(f"Run {run_id} is in status {run.status}, cannot be approved prior to READY/REVIEW")
+
+            subject = None
+            incomplete = []
+            if real_approval:
+                try:
+                    subject = approval_subject(run)
+                    incomplete = incomplete_review_axes(run)
+                except ValueError as exc:
+                    raise HumanReviewError(str(exc)) from exc
+                if incomplete and not (notes and notes.strip()):
+                    raise HumanReviewError("Review notes are required to acknowledge incomplete checks: " + ", ".join(incomplete))
+
+            now = datetime.now(timezone.utc)
+            record = HumanReviewRecord(
+                run_id=run_id,
+                reviewer=reviewer.strip(),
+                reviewer_id=reviewer.strip(),
+                review_source=review_source,
+                submitted_at=now,
+                client_source=client_source,
+                session_id=session_id,
+                subject_sha256=subject,
+                artifact_sha256=run.render_artifact.checksum_sha256 if subject else None,
+                review_revision=run.review_revision,
+                quality_report_id=run.quality_report.report_id if run.quality_report else None,
+                acknowledged_incomplete_axes=incomplete,
+                ratings=ratings,
+                decision=decision,
+                notes=notes,
+                changed_scenes=changed_scenes or [],
+                scene_feedback=scene_feedback or {},
+                is_operator_review=review_source == ReviewSource.REAL_OPERATOR,
+                approved_at=now if real_approval else None,
+                created_at=now,
             )
 
-        # Update run status
-        if decision == "APPROVED":
-            run.status = ProductionRunStatus.APPROVED
-            run.publication_status = PublicationStatus.APPROVED
-        else:
-            run.status = ProductionRunStatus.CHANGES_REQUESTED
+            # First-pass human approval tracking (attempt 1 without changes requested or manual intervention)
+            if review_source == ReviewSource.REAL_OPERATOR and run.first_pass_human_approval is None:
+                run.first_pass_human_approval = (
+                    decision == "APPROVED"
+                    and len(run.auto_fix_history) == 0
+                    and len(run.manual_interventions) == 0
+                )
 
-        run.human_review = record
-        run_repository.update(run)
+            # Update run status
+            if real_approval:
+                run.status = ProductionRunStatus.APPROVED
+                run.publication_status = PublicationStatus.APPROVED
+            elif decision == "CHANGES_REQUESTED" and review_source == ReviewSource.REAL_OPERATOR:
+                run.status = ProductionRunStatus.CHANGES_REQUESTED
 
-        # Persist to reviews dataset
-        self._persist_review(record)
+            run.human_review = record
         logger.info("Recorded %s review for run %s by %s (Decision: %s)", review_source.value, run_id, reviewer, decision)
         return record
 
@@ -131,8 +226,17 @@ class HumanReviewService:
         os.replace(tmp_path, file_path)
 
     def get_review(self, run_id: str) -> Optional[HumanReviewRecord]:
+        from production.remote_render import remote_render_enabled, load_remote_run
+        if remote_render_enabled():
+            remote = load_remote_run(run_id)
+            # An invalidated/absent approval must not be resurrected from an
+            # historical archive (including an archive of a failed transaction).
+            return remote.human_review if remote else None
         run = run_repository.get(run_id)
-        if run and run.human_review:
+        from production.tenant_scope import current_scope
+        if current_scope() and run is None:
+            return None
+        if run:
             return run.human_review
 
         # Check storage disk
@@ -152,7 +256,10 @@ class HumanReviewService:
         for f in self.storage_dir.glob("*.json"):
             try:
                 with open(f, "r", encoding="utf-8") as fp:
-                    dataset.append(json.load(fp))
+                    data = json.load(fp)
+                from production.tenant_scope import current_scope
+                if current_scope() is None or run_repository.get(data.get('run_id', '')):
+                    dataset.append(data)
             except Exception:
                 pass
         return dataset

@@ -1,5 +1,7 @@
 # 🛡️ 07. Agency Agents Architecture & Security Guardrails Specification
 
+> **Định hướng chuẩn hóa 03/12/2026:** Xem [Architecture Handbook](../../docs/architecture/README.md) cho kiến trúc mục tiêu và quy tắc triển khai thống nhất. Nội dung bên dưới là tài liệu tham khảo theo thời điểm; đối chiếu code và báo cáo hiện trạng trước khi áp dụng. Không coi mô tả tính năng là bằng chứng đã nghiệm thu runtime.
+
 ## 📌 1. Tổng Quan Về Kiến Trúc Agency Agents (`msitarzewski/agency-agents`)
 Hệ thống VisionFlow tiếp thu và triển khai 4 nhóm Agent chuyên biệt từ kiến trúc `msitarzewski/agency-agents` để tối ưu hóa hiệu suất và chất lượng đầu ra:
 

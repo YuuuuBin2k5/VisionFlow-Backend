@@ -1,9 +1,9 @@
 """
-AI Thumbnail Generation Service for VisionFlow Auto Production System.
-Generates 3 distinct high-CTR, dramatic, viral thumbnail candidates.
+Thumbnail candidates for human review in VisionFlow Auto Production.
 
-Default engine: Pollinations.ai (FLUX model) — completely free, no API key needed.
-Optional: Google Gemini image generation (requires paid API key with billing enabled).
+Default engine: Pollinations.ai; availability, entitlement and pricing must be
+checked with the provider. Local SVG fallback is not proof of image generation.
+Optional: Google Gemini image generation requires an eligible scoped API key.
 
 Set env var VISIONFLOW_THUMBNAIL_ENGINE=gemini to switch to Gemini.
 """
@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from production.credential_resolver import get_gemini_api_key
+from production.credential_resolver import get_gemini_api_key, ScopedProviderCredential
 
 logger = logging.getLogger("visionflow.production.thumbnail_generator")
 
@@ -29,7 +29,7 @@ THUMBNAIL_LOCAL_DIR = Path(__file__).resolve().parent.parent / ".runs_storage" /
 THUMBNAIL_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
 
 
-class ThumbnailGenerator:
+class ThumbnailGenerator(ScopedProviderCredential):
     """Generates dramatic, high-engagement thumbnails for vertical video (Shorts/TikTok) or horizontal video."""
 
     def __init__(self, api_key: Optional[str] = None, organization_id: Optional[str] = None, strict_credential: bool = False):
@@ -272,7 +272,7 @@ class ThumbnailGenerator:
 
         engine = os.getenv("VISIONFLOW_THUMBNAIL_ENGINE", "pollinations").lower()
         generated_urls: List[str] = []
-
+        client = None
         # ------------------------------------------------------------------ #
         #  PRIMARY: Pollinations.ai (FLUX) — free, no key needed             #
         # ------------------------------------------------------------------ #
@@ -315,10 +315,10 @@ class ThumbnailGenerator:
         generated_urls: List[str] = []
 
         try:
-            from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=api_key)
+            from production.provider_routing import create_gemini_client
+            client = create_gemini_client(api_key)
 
             # Gemini image generation models ("Nano Banana" series, Sep 2026)
             # Docs: https://ai.google.dev/gemini-api/docs/image-generation
@@ -431,6 +431,9 @@ class ThumbnailGenerator:
             logger.error("Error setting up Google GenAI client for thumbnail generation: %s", e)
             if self.strict_credential:
                 raise
+        finally:
+            if client is not None:
+                client.close()
 
         # If any slots are missing, fill with high-quality styled fallbacks
         if len(generated_urls) < count:

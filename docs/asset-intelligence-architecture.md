@@ -21,8 +21,9 @@
   diagnostics and downstream renderer/editor compatibility reverified.
 - Phase 7 — controlled canary readiness gate: implemented as an offline,
   human-reviewed go/no-go evaluator. It never launches or publishes a canary.
-- Phase 8 — real evidence acquisition: preflight implemented; the current
-  workstation is blocked on embedding dependencies and provider credentials.
+- Phase 8 — real evidence acquisition: preflight implemented and verified in
+  the isolated local runtime with active CPU OpenCLIP and both Vault-backed
+  provider credentials.
 - Phase 9 — reproducible benchmark runtime: implemented as a manual Python 3.12
   workflow isolated from API/render images, pending repository secrets and its
   first real execution.
@@ -32,6 +33,32 @@
 - Phase 11 — release candidate assembly and change isolation: implemented;
   Asset Intelligence/security files are separated from runtime logs and pilot
   output before staging.
+- Phase 12 — human-review evidence integrity: implemented; malformed,
+  duplicate, unmapped or incomplete ratings fail closed.
+- Phase 13 — deterministic integration isolation: implemented; test outcomes
+  no longer depend on developer state, credentials or live providers.
+- Phase 14 — benchmark chain of custody: implemented with one deterministic
+  benchmark ID across blind and private artifacts.
+- Phase 15 — pre-distribution bundle gate: implemented; the complete blind and
+  private packet is validated before reviewer upload.
+- Phase 16 — reproducible readiness receipt: implemented with exact input
+  hashes, threshold snapshot and deterministic decision ID.
+- Phase 17 — selected-candidate semantic safety: implemented with zero-tolerance
+  rank-1 wrong-entity and wrong-action gates.
+- Phase 18 — selected-candidate usability floor: implemented with a 90 percent
+  minimum rank-1 usability gate.
+- Phase 19 — real benchmark execution and evidence handoff: implemented as an
+  isolated local Docker runtime with worker-authenticated Vault-to-Docker-secret
+  handoff; a real ACTIVE run proved the runtime but was correctly blocked by
+  provider rate limits, so human review has not started. GitHub Actions remains
+  an optional fallback rather than a production or local-render dependency.
+- Phase 20 — resumable benchmark evidence acquisition: implemented with a
+  private, configuration-bound, atomic per-intent checkpoint. Provider quota
+  failures can resume without converting partial evidence into a reviewer
+  packet; final export remains pending an error-free complete run.
+- Phase 21 — provider quota intelligence: implemented as redacted operational
+  telemetry for Pexels/Pixabay responses. Successful quota headers and later
+  429 status are retained per run without URLs, response bodies or credentials.
 
 ## Contract boundaries
 

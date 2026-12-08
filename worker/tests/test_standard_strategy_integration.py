@@ -52,6 +52,7 @@ class StandardStrategyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             patch("worker.services.retention_director_service.RetentionDirectorService", return_value=mock_retention_director),
             patch("worker.application.narration_handoff.NarrationHandoffCoordinator", return_value=mock_handoff_coordinator),
             patch("worker.application.render_strategies.standard_strategy.log_realtime_progress"),
+            patch("worker.application.render_strategies.standard_strategy.update_task_progress"),
         ]
 
         for p in patches:

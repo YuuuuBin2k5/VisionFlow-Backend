@@ -1,3 +1,4 @@
+import { assertLegacyProviderMigrated } from './geminiHelper';
 import { Telegraf, Markup } from 'telegraf';
 import dotenv from 'dotenv';
 import prisma from '../database/db';
@@ -67,30 +68,9 @@ const CANCELLABLE_PIPELINE_STATES = [
   'PUBLISHING',
   'USER_APPROVED',
 ];
-const GEMINI_MODEL_CANDIDATES = [
-  process.env.GEMINI_MODEL,
-  process.env.GOOGLE_GEMINI_MODEL,
-  'gemini-2.0-flash',
-  'gemini-2.5-flash',
-  'gemini-1.5-flash-latest',
-  'gemini-1.5-flash',
-].filter(Boolean) as string[];
 
-function getGeminiGenerationConfig(config: Record<string, unknown>, fallbackTemperature: number) {
-  const temperature = typeof config.temperature === 'number' && config.temperature >= 0 && config.temperature <= 2
-    ? config.temperature
-    : fallbackTemperature;
-  const responseMimeType = typeof config.response_mime_type === 'string' && config.response_mime_type.trim()
-    ? config.response_mime_type.trim()
-    : 'application/json';
-  const maxOutputTokens = typeof config.max_output_tokens === 'number'
-    && Number.isInteger(config.max_output_tokens)
-    && config.max_output_tokens >= 1
-    && config.max_output_tokens <= 8192
-    ? config.max_output_tokens
-    : undefined;
-  return { temperature, responseMimeType, ...(maxOutputTokens ? { maxOutputTokens } : {}) };
-}
+
+
 const AMBIGUOUS_MUSIC_TITLE_NORMALIZED = new Set([
   'tunglacuaanhau',
 ]);
@@ -684,126 +664,11 @@ function buildArtistRequiredError(songTitle: string) {
   return `Tên bài "${songTitle}" có nhiều phiên bản/nghệ sĩ nên hệ thống không tự đoán để tránh sai file. Vui lòng nhập rõ theo mẫu /music_video ${songTitle} | Ca sĩ.`;
 }
 
-async function resolveConcreteMusicIdea(songTitle: string, artistName: string) {
+async function resolveConcreteMusicIdea(songTitle: string, artistName: string): Promise<{ songTitle: string; artistName: string; mood: string }> {
   if (!isAutoMusicValue(songTitle) && !isAutoMusicValue(artistName)) {
     return { songTitle, artistName, mood: 'COZY_CHILL' };
   }
-
-  const hasSpecificTitle = !isAutoMusicValue(songTitle);
-  const hasSpecificArtist = !isAutoMusicValue(artistName);
-  if (hasSpecificTitle && !hasSpecificArtist && isKnownAmbiguousMusicTitle(songTitle)) {
-    throw new Error(buildArtistRequiredError(songTitle));
-  }
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('Không thể tự chọn bài hát vì GEMINI_API_KEY chưa được cấu hình. Vui lòng nhập rõ tên bài hát và ca sĩ, hoặc cấu hình Gemini.');
-  }
-
-  try {
-    const fixedTitleFallback = `
-Bạn là giám đốc dữ liệu âm nhạc Việt Nam.
-Người dùng đã cung cấp TÊN BÀI HÁT CỐ ĐỊNH. Bạn chỉ được tìm/điền đúng ca sĩ hoặc nghệ sĩ của bài đó.
-TUYỆT ĐỐI KHÔNG đổi sang bài hát khác.
-
-ĐẦU VÀO:
-- Tên bài cố định: "{{song_title}}"
-- Ca sĩ hiện tại: "{{artist_name}}"
-
-ĐẦU RA JSON DUY NHẤT:
-{"song_title":{{song_title_json}},"artist_name":"Ca sĩ cụ thể của đúng bài này","mood":"SAD_RAIN|CYBERPUNK_NIGHT|COZY_CHILL|FOCUS_LOFI","confidence":0.0,"ambiguous":false,"candidates":[]}
-
-Nếu tên bài có nhiều ca sĩ/phiên bản phổ biến hoặc bạn không chắc trên 90%, bắt buộc trả:
-{"song_title":{{song_title_json}},"artist_name":"","mood":"COZY_CHILL","confidence":0.0,"ambiguous":true,"candidates":["Tên bài - Ca sĩ 1","Tên bài - Ca sĩ 2"]}
-`;
-    const automaticFallback = `
-Bạn là giám đốc âm nhạc TikTok Việt Nam.
-Hãy chọn đúng 1 bài nhạc Việt/TikTok trend cụ thể để người dùng có thể tự cung cấp file audio.
-Nếu đã có tên bài nhưng thiếu ca sĩ, hãy điền ca sĩ phù hợp.
-
-ĐẦU VÀO:
-- Tên bài: "{{song_title}}"
-- Ca sĩ: "{{artist_name}}"
-
-ĐẦU RA JSON DUY NHẤT:
-{"song_title":"Tên bài cụ thể","artist_name":"Ca sĩ cụ thể","mood":"SAD_RAIN|CYBERPUNK_NIGHT|COZY_CHILL|FOCUS_LOFI","confidence":0.0,"ambiguous":false,"candidates":[]}
-`;
-    const promptKey = hasSpecificTitle && !hasSpecificArtist
-      ? 'music_song_resolver_fixed_title'
-      : 'music_song_selector';
-    const fallbackPrompt = hasSpecificTitle && !hasSpecificArtist ? fixedTitleFallback : automaticFallback;
-    const resolved = await resolveProductionPromptWithConfig(
-      promptKey,
-      {
-        song_title: songTitle,
-        artist_name: artistName,
-        song_title_json: JSON.stringify(songTitle),
-      },
-      fallbackPrompt
-        .replace(/{{song_title}}/g, songTitle)
-        .replace(/{{artist_name}}/g, artistName)
-        .replace(/{{song_title_json}}/g, JSON.stringify(songTitle)),
-      { model_candidates: GEMINI_MODEL_CANDIDATES, temperature: 0.55, response_mime_type: 'application/json' },
-    );
-    const configuredModels = typeof resolved.config.model === 'string' && resolved.config.model.trim()
-      ? [resolved.config.model.trim()]
-      : Array.isArray(resolved.config.model_candidates)
-        ? resolved.config.model_candidates.filter((model): model is string => typeof model === 'string' && model.length > 0)
-        : [];
-    const models = configuredModels.length ? configuredModels : GEMINI_MODEL_CANDIDATES;
-    const generationConfig = getGeminiGenerationConfig(resolved.config, 0.55);
-    let raw = '';
-    const errors: string[] = [];
-    for (const model of models) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: resolved.content }] }],
-            generationConfig,
-          }),
-        });
-        if (!response.ok) {
-          errors.push(`${model}: ${response.status}`);
-          continue;
-        }
-        const data: any = await response.json();
-        raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        if (raw) break;
-        errors.push(`${model}: empty response`);
-      } catch (modelError: any) {
-        errors.push(`${model}: ${modelError.message}`);
-      }
-    }
-    if (!raw) {
-      throw new Error(`Không model Gemini nào phản hồi hợp lệ (${errors.join('; ')}).`);
-    }
-    const parsed = raw ? JSON.parse(raw.trim()) : null;
-    const resolvedTitle = String(parsed?.song_title || '').trim();
-    const resolvedArtist = String(parsed?.artist_name || '').trim();
-    const confidence = Number(parsed?.confidence ?? 0.75);
-    const ambiguous = parsed?.ambiguous === true || parsed?.needs_artist === true;
-    if (hasSpecificTitle && !hasSpecificArtist && (ambiguous || confidence < 0.9)) {
-      const candidates = Array.isArray(parsed?.candidates) && parsed.candidates.length
-        ? ` Gợi ý đang mơ hồ: ${parsed.candidates.slice(0, 3).join('; ')}.`
-        : '';
-      throw new Error(`${buildArtistRequiredError(songTitle)}${candidates}`);
-    }
-    if (!resolvedTitle || !resolvedArtist || isAutoMusicValue(resolvedTitle) || isAutoMusicValue(resolvedArtist)) {
-      throw new Error('Gemini không trả về được tên bài hát và ca sĩ cụ thể.');
-    }
-    if (hasSpecificTitle && normalizeMusicText(resolvedTitle) !== normalizeMusicText(songTitle)) {
-      throw new Error(`Gemini đã đổi bài hát từ "${songTitle}" sang "${resolvedTitle}", nên hệ thống đã dừng để tránh sai file.`);
-    }
-    return {
-      songTitle: hasSpecificTitle ? songTitle : resolvedTitle,
-      artistName: resolvedArtist,
-      mood: parsed?.mood || 'COZY_CHILL',
-    };
-  } catch (error: any) {
-    throw new Error(`Không thể tự chọn bài hát cụ thể bằng Gemini: ${error.message}. Vui lòng nhập rõ theo mẫu /music_video Tên bài | Ca sĩ.`);
-  }
+  assertLegacyProviderMigrated();
 }
 
 async function ensureConcreteMusicIdeaForJob(job: any) {
@@ -1686,63 +1551,7 @@ function formatNaturalTargetDate(targetDateStr: string) {
 
 // Gọi Gemini AI trong Node.js để sinh ý tưởng video đơn lẻ
 async function generateSingleVideoIdea(topic: string, targetAudience: string): Promise<{ title: string, concept: string, mood: string }> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return {
-      title: `Ý tưởng: ${topic}`,
-      concept: `Video ngắn về ${topic} cho ${targetAudience}`,
-      mood: 'educational',
-    };
-  }
-  const fallbackPrompt = `
-Bạn là chuyên gia sáng tạo nội dung TikTok viral hàng đầu Việt Nam. Hãy đề xuất 1 ý tưởng video ngắn cực kỳ hấp dẫn dựa trên thông tin sau:
-- Chủ đề: "{{topic}}"
-- Đối tượng xem mục tiêu: "{{target_audience}}"
-
-Hãy trả về kết quả dưới dạng JSON duy nhất, có cấu trúc:
-{
-  "title": "Tiêu đề video viral cực chất (dưới 60 ký tự, thu hút, tò mò, gây bất ngờ)",
-  "concept": "Mô tả ngắn gọn về ý tưởng và kịch bản phân cảnh chính của video",
-  "mood": "educational"
-}
-Lưu ý quan trọng: Phần "mood" phải chọn một trong các giá trị: "educational", "energetic", "lofi", "chill", "dramatic". Chỉ trả về chuỗi JSON thô hợp lệ, không bọc trong markdown tam giác hay bất cứ ký tự nào khác.
-`;
-  const resolved = await resolveProductionPromptWithConfig(
-    'short_video_idea_generator',
-    { topic, target_audience: targetAudience },
-    fallbackPrompt.replace('{{topic}}', topic).replace('{{target_audience}}', targetAudience),
-    { model: 'gemini-1.5-flash', temperature: 0.7, response_mime_type: 'application/json' },
-  );
-  try {
-    const model = typeof resolved.config.model === 'string' && resolved.config.model ? resolved.config.model : 'gemini-1.5-flash';
-    const generationConfig = getGeminiGenerationConfig(resolved.config, 0.7);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: resolved.content }] }],
-        generationConfig,
-      }),
-    });
-    if (!response.ok) throw new Error(`Gemini status ${response.status}`);
-    const data: any = await response.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!raw) throw new Error('Empty response from Gemini');
-    const parsed = JSON.parse(raw.trim());
-    return {
-      title: parsed.title || `Ý tưởng: ${topic}`,
-      concept: parsed.concept || `Video ngắn về ${topic}`,
-      mood: parsed.mood || 'educational',
-    };
-  } catch (error) {
-    console.error('Failed to generate video idea with Gemini:', error);
-    return {
-      title: `Bí quyết ${topic} cực hay`,
-      concept: `Video chia sẻ về ${topic} cho đối tượng ${targetAudience}`,
-      mood: 'educational',
-    };
-  }
+  assertLegacyProviderMigrated();
 }
 
 // Logic thực thi khởi tạo chiến dịch 1 video đơn lẻ
@@ -2031,51 +1840,9 @@ bot.command('pending', async (ctx) => {
  * Trả về JSON gồm mood, remix_style, bpm, caption.
  */
 async function generateSmartSuggestions(songTitle: string, artistName: string): Promise<Record<string, string> | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
-  try {
-    const fallbackPrompt = `
-Bạn là giám đốc sáng tạo kênh âm nhạc TikTok hàng đầu Việt Nam.
-Phân tích bài hát và đề xuất thông số kỹ thuật phù hợp nhất:
-
-BÀI HÁT: "{{song_title}}"
-NGHỆ SĨ: "{{artist_name}}"
-
-Trả về JSON DUY NHẤT (không markdown):
-{
-  "mood": "SAD_RAIN | CYBERPUNK_NIGHT | COZY_CHILL | FOCUS_LOFI",
-  "remix_style": "trend_bass | deep_house | lofi_chill",
-  "bpm": "<số nguyên từ 70 đến 140>",
-  "caption": "<câu caption nghệ thuật tiếng Việt dưới 80 ký tự>",
-  "visual_keywords": "<3 từ khóa tiếng Anh tìm video nền Pexels>",
-  "rationale": "<lý do ngắn gọn 1 câu>"
-}
-`;
-    const resolved = await resolveProductionPromptWithConfig(
-      'music_visual_suggestions',
-      { song_title: songTitle, artist_name: artistName },
-      fallbackPrompt.replace('{{song_title}}', songTitle).replace('{{artist_name}}', artistName),
-      { model: 'gemini-1.5-flash', temperature: 0.3, response_mime_type: 'application/json' },
-    );
-    const model = typeof resolved.config.model === 'string' && resolved.config.model ? resolved.config.model : 'gemini-1.5-flash';
-    const generationConfig = getGeminiGenerationConfig(resolved.config, 0.3);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: resolved.content }] }],
-        generationConfig,
-      }),
-    });
-    if (!resp.ok) return null;
-    const data: any = await resp.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  // Optional hints stay unavailable until the authenticated workflow mapping is
+  // migrated. Viewing/editing existing configuration does not require AI.
+  return null;
 }
 
 /**
@@ -2147,6 +1914,10 @@ async function buildJobConfigDisplay(jobId: number, job: any, metadata: any, wit
       lines.push(``);
       lines.push(`📌 *Áp dụng ngay:*`);
       lines.push(`\`/set_job_config ${jobId} ${configStr}\``);
+    } else {
+      lines.push('');
+      lines.push('ℹ️ Gợi ý AI chưa khả dụng: luồng Telegram chưa gắn quyền tổ chức và ngân sách.');
+      lines.push(`📌 Cập nhật thủ công: \`/set_job_config ${jobId} mood=COZY_CHILL\``);
     }
   } else if (isMusicVideo) {
     lines.push(``);

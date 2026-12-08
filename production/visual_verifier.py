@@ -14,6 +14,7 @@ from typing import Any, Sequence
 from pydantic import BaseModel, Field
 
 from production.contracts import VisualIntent
+from production.credential_resolver import ScopedProviderCredential
 
 
 class VerificationRisk(str, Enum):
@@ -64,17 +65,18 @@ class VisualVerifier(ABC):
     ) -> VisualVerificationResult: ...
 
 
-class GeminiVisualVerifier(VisualVerifier):
+class GeminiVisualVerifier(ScopedProviderCredential, VisualVerifier):
     """Optional Gemini implementation; business logic depends only on VisualVerifier."""
 
     provider_name = "gemini"
 
-    def __init__(self, api_key: str | None = None, model_id: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: str | None = None, model_id: str | None = None):
         from production.credential_resolver import get_gemini_api_key
 
-        self.api_key = api_key or get_gemini_api_key()
-        self.model_id = model_id
-        self.model_version = model_id
+        self.api_key = api_key
+        from production.provider_routing import gemini_model
+        self.model_id = model_id or gemini_model('visual_verifier')
+        self.model_version = self.model_id
 
     @property
     def available(self) -> bool:
@@ -86,9 +88,10 @@ class GeminiVisualVerifier(VisualVerifier):
         visual_intent: VisualIntent,
         context: dict[str, Any],
     ) -> VisualVerificationResult:
-        if not self.available or not frames:
+        key = self.api_key
+        if not key or not frames:
             raise RuntimeError("VLM_NOT_CONFIGURED")
-        from google import genai
+        from production.provider_routing import create_gemini_client, gemini_generation_config
         from PIL import Image
 
         images = []
@@ -109,10 +112,15 @@ class GeminiVisualVerifier(VisualVerifier):
             },
             "output_schema": VisualVerificationResult.model_json_schema(),
         }
-        client = genai.Client(api_key=self.api_key)
-        response = client.models.generate_content(
-            model=self.model_id,
-            contents=images + [json.dumps(prompt, ensure_ascii=False)],
-            config={"response_mime_type": "application/json"},
-        )
-        return VisualVerificationResult.model_validate_json(response.text)
+        client = create_gemini_client(key)
+        try:
+            response = client.models.generate_content(
+                model=self.model_id,
+                contents=images + [json.dumps(prompt, ensure_ascii=False)],
+                config=gemini_generation_config('visual_verifier', self.model_id),
+            )
+            return VisualVerificationResult.model_validate_json(response.text)
+        finally:
+            client.close()
+            for image in images:
+                image.close()

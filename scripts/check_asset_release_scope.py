@@ -20,6 +20,7 @@ EXACT_RELEASE_FILES = {
     "production/asset_resolver.py",
     "production/channel_profile.py",
     "production/orchestrator.py",
+    "production/provider_quota.py",
     "production/config/asset_resolver_v2.yaml",
     "production/license_gate.py",
     "production/segment_intelligence.py",
@@ -31,13 +32,16 @@ EXACT_RELEASE_FILES = {
     "scripts/check_asset_benchmark_workflow.py",
     "scripts/check_asset_canary_readiness.py",
     "scripts/download_and_sync_audio.py",
+    "scripts/materialize_asset_benchmark_secrets.py",
     "scripts/preflight_asset_phase8.py",
+    "scripts/run_asset_benchmark_local.ps1",
     "scripts/security-scan.ps1",
     "scripts/validate_asset_benchmark_packet.py",
     "tests/test_phase4_visual_asset_resolver.py",
 }
 
 RELEASE_PREFIXES = (
+    "deploy/asset-benchmark/",
     "docs/asset-intelligence-",
     "production/asset_benchmark.py",
     "production/asset_feedback.py",

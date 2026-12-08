@@ -8,6 +8,7 @@ Proves:
 """
 
 import asyncio
+import pytest
 import sys
 from pathlib import Path
 
@@ -27,8 +28,8 @@ def test_case_a_idempotency():
         request = InputNormalizer.normalize(raw_instruction="Chủ đề kiểm thử idempotency", requested_format="short")
         run = orchestrator.create_run(request)
 
-        stage_name = "research_story"
-        input_data = {"topic": "chủ đề test", "version": 1}
+        stage_name = "input_normalization"
+        input_data = request.model_dump(mode='json')
 
         # First execution
         out1 = await orchestrator._run_stage_idempotent(run.id, stage_name, input_data, 30)
@@ -63,8 +64,11 @@ def test_case_b_stage_retry():
         count_norm_before = orchestrator.get_execution_count(run.id, "input_normalization")
         count_ingest_before = orchestrator.get_execution_count(run.id, "source_ingest")
 
-        # Now retry from stage "research_story" (stage index 2)
-        await orchestrator.retry_stage(run.id, "research_story")
+        # Missing/unverified upstream stages must not be invented by retry.
+        # Successful media retries are covered with encoded fixtures in
+        # test_stage_execution_recovery.py.
+        with pytest.raises(ValueError, match='UPSTREAM_CHECKPOINT_REQUIRED'):
+            await orchestrator.retry_stage(run.id, "research_story")
 
         count_norm_after = orchestrator.get_execution_count(run.id, "input_normalization")
         count_ingest_after = orchestrator.get_execution_count(run.id, "source_ingest")

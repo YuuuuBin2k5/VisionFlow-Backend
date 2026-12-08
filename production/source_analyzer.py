@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import time
@@ -24,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from production.config_loader import config_loader
 from production.contracts import SourceAssetRecord, SourceSceneRecord
-from production.repositories.source_repository import get_scene_repository
+from production.repositories.source_repository import get_scene_repository, get_source_repository
 from production.scene_indexer import get_ffmpeg_binary
 from production.source_ingest import MEDIA_CACHE_DIR
 
@@ -134,12 +135,14 @@ class VisionAnalyzerProvider(ABC):
         pass
 
 
-from production.credential_resolver import get_gemini_api_key
+from production.credential_resolver import get_gemini_api_key, ScopedProviderCredential
 
 
-class GeminiVisionProvider(VisionAnalyzerProvider):
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or get_gemini_api_key()
+class GeminiVisionProvider(ScopedProviderCredential, VisionAnalyzerProvider):
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
+        from production.provider_routing import gemini_model
+        self.api_key = api_key
+        self.model_name = model_name or gemini_model('scene_vision')
 
     def analyze_scene(
         self,
@@ -147,18 +150,22 @@ class GeminiVisionProvider(VisionAnalyzerProvider):
         transcript_span: Optional[str],
         source_meta: Dict[str, Any],
     ) -> StructuredSceneAnalysis:
-        if not self.api_key or not keyframes:
+        key = self.api_key
+        if not key or not keyframes:
             raise ValueError("GeminiVisionProvider unavailable or no keyframes provided")
 
+        from production.provider_routing import create_gemini_client, gemini_generation_config
+        client = create_gemini_client(key)
+        images = []
         try:
-            from google import genai
-            client = genai.Client(api_key=self.api_key)
             from PIL import Image
 
-            images = []
             for kf in keyframes[:2]:
                 if Path(kf).exists():
-                    images.append(Image.open(kf))
+                    with Image.open(kf) as opened:
+                        images.append(opened.copy())
+            if not images:
+                raise ValueError('VISION_INPUT_FRAMES_MISSING')
 
             prompt = (
                 "Analyze these representative video frames. Provide a structured JSON response with: "
@@ -172,15 +179,19 @@ class GeminiVisionProvider(VisionAnalyzerProvider):
             )
 
             resp = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=self.model_name,
                 contents=images + [prompt],
-                config={"response_mime_type": "application/json"},
+                config=gemini_generation_config('scene_vision', self.model_name),
             )
 
             data = json.loads(resp.text)
             return StructuredSceneAnalysis.model_validate(data)
         except Exception as e:
-            raise ValueError(f"Gemini Vision API error: {e}")
+            raise ValueError('Gemini vision failed') from e
+        finally:
+            client.close()
+            for image in images:
+                image.close()
 
 
 class HeuristicVisionProvider(VisionAnalyzerProvider):
@@ -235,15 +246,31 @@ class HeuristicVisionProvider(VisionAnalyzerProvider):
 class SourceAnalyzerService:
     def __init__(self):
         self.scene_repo = get_scene_repository()
-        self.gemini_provider = GeminiVisionProvider()
+        self.source_repo = get_source_repository()
         self.heuristic_provider = HeuristicVisionProvider()
+
+    @staticmethod
+    def _digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _analysis_input(self, source, scene, provider, transcript):
+        from production.remote_manifest import sha256_file
+        return self._digest({'version': 'source-vision-v2', 'provider': type(provider).__name__,
+            'model': getattr(provider, 'model_name', 'local'), 'transcript': transcript,
+            'metadata': {key: value for key, value in source.metadata_json.items() if key != '_scene_analysis'},
+            'frames': [sha256_file(Path(path)) if Path(path).is_file() else None for path in scene.keyframes]})
+
+    def _analysis_output(self, scene):
+        return self._digest({name: getattr(scene, name) for name in
+            ('description', 'entities', 'actions', 'location_context', 'shot_type', 'motion_score')})
 
     def _get_active_vision_provider(self) -> VisionAnalyzerProvider:
         """Consults model_routing.yaml for active vision engine."""
         routing = config_loader.model_routing
         preferred = routing.get("vision_routing", {}).get("preferred", "gemini")
-        if preferred == "gemini" and get_gemini_api_key():
-            return self.gemini_provider
+        from production.provider_routing import active_gemini_key
+        if preferred == "gemini" and active_gemini_key():
+            return GeminiVisionProvider()
         return self.heuristic_provider
 
     def analyze_source_scenes(self, source: SourceAssetRecord) -> List[SourceSceneRecord]:
@@ -258,6 +285,9 @@ class SourceAnalyzerService:
         scenes = self.scene_repo.list_by_source(source.id)
         if not scenes:
             return []
+        source = self.source_repo.get(source.id)
+        if not source:
+            raise ValueError('Analysis source is not available in this organization')
 
         # 1. Faster-Whisper audio extraction
         video_path = Path(source.storage_ref or source.original_uri or "")
@@ -267,10 +297,7 @@ class SourceAnalyzerService:
         updated_scenes: List[SourceSceneRecord] = []
 
         for scn in scenes:
-            # Failure / Resume check (Section 18): If scene is already analyzed, skip!
-            if scn.description and len(scn.entities) > 0:
-                updated_scenes.append(scn)
-                continue
+            from production.provider_routing import record_provider_event
 
             # Link transcript span
             matching_texts = [
@@ -280,8 +307,16 @@ class SourceAnalyzerService:
             ]
             transcript_span = " ".join(matching_texts).strip() if matching_texts else None
             scn.transcript = transcript_span
+            witness = source.metadata_json.get('_scene_analysis', {}).get(scn.id, {})
+            if (scn.description and witness.get('input_hash') == self._analysis_input(source, scn, provider, transcript_span)
+                    and witness.get('output_hash') == self._analysis_output(scn)):
+                record_provider_event('scene_vision', provider, outcome='CACHED')
+                updated_scenes.append(scn)
+                continue
 
             # Analyze structured vision
+            active_provider = provider
+            reason = 'LOCAL_HEURISTIC' if provider is self.heuristic_provider else None
             try:
                 analysis = provider.analyze_scene(
                     keyframes=scn.keyframes,
@@ -289,12 +324,18 @@ class SourceAnalyzerService:
                     source_meta=source.metadata_json,
                 )
             except Exception:
+                record_provider_event('scene_vision', provider, outcome='FAILED', reason='PROVIDER_ERROR')
+                if provider is self.heuristic_provider:
+                    raise
+                active_provider = self.heuristic_provider
+                reason = 'PROVIDER_ERROR'
                 # Fallback to heuristic provider on error
                 analysis = self.heuristic_provider.analyze_scene(
                     keyframes=scn.keyframes,
                     transcript_span=transcript_span,
                     source_meta=source.metadata_json,
                 )
+            record_provider_event('scene_vision', active_provider, reason=reason)
 
             # Apply validated structured output
             scn.description = analysis.description
@@ -306,6 +347,15 @@ class SourceAnalyzerService:
 
             # Persist updated scene
             self.scene_repo.save(scn)
+            # Keep the segmentation fingerprint in scene.analysis_version. Store
+            # analysis evidence under the existing owning source JSON metadata.
+            source = self.source_repo.get(source.id).model_copy(deep=True)
+            witnesses = dict(source.metadata_json.get('_scene_analysis', {}))
+            witnesses[scn.id] = {'provider': type(active_provider).__name__, 'model': getattr(active_provider, 'model_name', None),
+                'input_hash': self._analysis_input(source, scn, active_provider, transcript_span),
+                'output_hash': self._analysis_output(scn)}
+            source.metadata_json['_scene_analysis'] = witnesses
+            self.source_repo.save(source)
             updated_scenes.append(scn)
 
         return updated_scenes

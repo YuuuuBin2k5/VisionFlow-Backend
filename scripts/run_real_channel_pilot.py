@@ -1,5 +1,5 @@
 """
-Real Channel Pilot Runner — Production Validation & Learning Loop (10 Videos)
+Legacy fixture runner — scripted scenarios, not a real customer pilot.
 Target Channel: goc_chiem_nghiem_yuubin ("Góc Chiêm Nghiệm | YuuBin")
 
 Executes 10 distinct video runs covering:
@@ -9,13 +9,14 @@ Executes 10 distinct video runs covering:
 - 2 SCRIPT-mode (author-supplied full plain text scripts)
 
 Enforces:
-- run_environment = RunEnvironment.PILOT
-- Canonical 15-stage pipeline with real FFmpeg rendering
-- Operator interventions & visual/script ground truth capture
-- 8-axis human rubric ratings + scene-level feedback
-- Channel profile recommendation generation & explicit approval
-- Publishing bridge smoke test with idempotency check
-- Compiles and exports scripts/pilot_production_report.json
+- run_environment = RunEnvironment.FIXTURE
+- Existing pipeline execution; dependencies must be configured separately
+- Scripted interventions and simulated reviews, excluded from operator evidence
+- Preserve measured telemetry; never substitute scripted usage or latency
+- No automated approval or publication
+
+The historical filename is retained for callers. This is not an offline-safe
+test entrypoint: use pytest's offline runtime fixture for automated verification.
 """
 
 from __future__ import annotations
@@ -39,23 +40,17 @@ sys.path.insert(0, str(BASE_DIR))
 
 from production.contracts import (
     AutoVideoRequest,
-    ChannelRecommendationStatus,
-    CostTelemetry,
     HumanReviewRatings,
     InputMode,
-    LatencyTelemetry,
     ManualInterventionType,
     InterventionSource,
     ProductionFormat,
     ProductionRun,
     ProductionRunStatus,
-    PublicationStatus,
-    QualityStatus,
     RunEnvironment,
     ReviewSource,
     SceneFeedbackItem,
     SceneFeedbackTag,
-    SceneNarration,
     ScriptPlan,
     SourceInput,
 )
@@ -63,9 +58,6 @@ from production.orchestrator import orchestrator
 from production.repositories.run_repository import run_repository
 from production.human_review import human_review_service
 from production.pilot_learning import pilot_learning_service
-from production.publishing_bridge import PublicationRequest, publishing_bridge
-from production.channel_profile import channel_profile_registry
-from production.telemetry import CostTracker, LatencyTracker
 
 CHANNEL_ID = "goc_chiem_nghiem_yuubin"
 
@@ -421,7 +413,7 @@ async def run_single_pilot_video(spec: dict) -> ProductionRun:
         language="vi",
         voice="vi-VN-NamMinhNeural",
         channel_profile_id=CHANNEL_ID,
-        run_environment=RunEnvironment.PILOT,
+        run_environment=RunEnvironment.FIXTURE,
     )
 
     # 2. Create and execute run through orchestrator
@@ -441,50 +433,17 @@ async def run_single_pilot_video(spec: dict) -> ProductionRun:
     if updated_run.render_artifact:
         mp4_path = Path(updated_run.render_artifact.internal_file_path)
         logger.info(
-            "Render Artifact verified: %s (Size: %d bytes, Dur: %.1fs)",
+            "Recorded render metadata: %s (Size: %d bytes, Dur: %.1fs)",
             mp4_path.name,
             updated_run.render_artifact.file_size_bytes,
             updated_run.render_artifact.duration_seconds,
         )
     else:
         logger.error("No render artifact produced for run %s!", run.id)
+        return updated_run
 
-    # 3. Simulate Realistic Telemetry (LLM, TTS, CPU render, Latencies)
-    cost_tracker = CostTracker()
-    cost_tracker.record_llm_call("research_story", "gemini", "gemini-1.5-flash", 420, 280, 650)
-    cost_tracker.record_llm_call("script_generation", "gemini", "gemini-1.5-flash", 650, 480, 850)
-    cost_tracker.record_llm_call("visual_planning", "gemini", "gemini-1.5-flash", 520, 310, 720)
-
-    dur_sec = updated_run.render_artifact.duration_seconds if updated_run.render_artifact else dur
-    char_count = len(updated_run.script_plan.full_script) if updated_run.script_plan else 120
-    render_sec = round(dur_sec * 0.45, 2)
-    updated_run.cost_telemetry = cost_tracker.build_telemetry(
-        video_duration_seconds=dur_sec,
-        render_seconds=render_sec,
-        tts_chars=char_count,
-        stock_requests=2,
-    )
-
-    stage_durations = {
-        "input_normalization": 60,
-        "source_ingest": 180,
-        "scene_indexing": 250,
-        "scene_analysis": 300,
-        "scene_embedding": 190,
-        "scene_retrieval": 150,
-        "research_story": 850,
-        "script_generation": 950,
-        "script_quality_gate": 120,
-        "visual_planning": 680,
-        "asset_resolution": 450,
-        "editor_planning": 320,
-        "tts_timing": 1200,
-        "timeline_compose": 250,
-        "render_handoff": int(render_sec * 1000),
-        "final_qc": 800,
-    }
-    updated_run.latency_telemetry = LatencyTracker.calculate_telemetry(stage_durations)
-    run_repository.update(updated_run)
+    # 3. Keep telemetry written by the executor. This script has no independent
+    # provider-usage, billing or stage-duration measurements to add.
 
     # 4. Handle Planned Operator Interventions & Ground Truth
     intervention = spec.get("intervention")
@@ -534,36 +493,37 @@ async def run_single_pilot_video(spec: dict) -> ProductionRun:
         idx: SceneFeedbackItem(
             scene_index=idx,
             tag=tag,
-            notes=f"Scene {idx} evaluated during real pilot review.",
+            notes=f"Scripted fixture feedback for scene {idx}; not an operator observation.",
         )
         for idx, tag in spec["scene_tags"].items()
     }
 
     review_record = human_review_service.submit_review(
         run_id=updated_run.id,
-        reviewer="lead_editor_viet",
+        reviewer="fixture_simulated_editor",
         ratings=spec["ratings"],
-        notes=f"Verified real pilot short #{slot}: '{instruction[:30]}...' — safe layout & balanced audio.",
+        notes=f"Simulated fixture #{slot}; ratings are scripted, not measured quality or operator approval.",
         decision="APPROVED",
         scene_feedback=scene_feedback,
         review_source=ReviewSource.SIMULATED_OPERATOR,
         client_source="run_real_channel_pilot",
     )
-    logger.info("Human Review submitted: Decision = %s", review_record.decision)
+    logger.info("Simulated review recorded: %s; grants no operator approval", review_record.decision)
 
     final_run = run_repository.get(updated_run.id)
-    assert final_run.status == ProductionRunStatus.APPROVED, f"Expected APPROVED, got {final_run.status}"
+    if final_run.status == ProductionRunStatus.APPROVED:
+        raise RuntimeError("A scripted fixture must not acquire operator approval")
 
     t_total = time.time() - t_start
-    logger.info("COMPLETED PILOT VIDEO [%d/10] in %.2fs — Status: APPROVED", slot, t_total)
+    logger.info("Fixture [%d/10] returned in %.2fs — Status: %s", slot, t_total, final_run.status)
     return final_run
 
 
 async def main():
     logger.info("=" * 80)
-    logger.info("STARTING VISIONFLOW 10-VIDEO REAL CHANNEL PILOT VALIDATION")
+    logger.info("STARTING VISIONFLOW SCRIPTED FIXTURE RUNNER; NOT A REAL PILOT")
     logger.info("Channel: %s ('Góc Chiêm Nghiệm | YuuBin')", CHANNEL_ID)
-    logger.info("Environment: RunEnvironment.PILOT")
+    logger.info("Environment: RunEnvironment.FIXTURE")
     logger.info("=" * 80)
 
     pilot_runs: list[ProductionRun] = []
@@ -573,7 +533,7 @@ async def main():
         pilot_runs.append(run)
 
     logger.info("\n" + "=" * 80)
-    logger.info("ALL 10 PILOT VIDEOS EXECUTED & APPROVED SUCCESSFULLY")
+    logger.info("Fixture loop returned %d runs; no operator approval or publication requested", len(pilot_runs))
     logger.info("=" * 80)
 
     # ── Channel Profile Learning Loop ─────────────────────────────────────────
@@ -602,38 +562,23 @@ async def main():
 
     if approved_rec:
         logger.info(
-            "[Learning Loop] Operator reviewing and approving recommendation: %s (%s)",
+            "[Learning Loop] Suggested recommendation awaiting a real operator: %s (%s)",
             approved_rec.recommendation_id,
             approved_rec.parameter,
         )
         logger.info("Recommendation %s remains SUGGESTED: automated pilot cannot approve ChannelProfile changes", approved_rec.recommendation_id)
 
-    # ── Publishing Bridge Smoke Test ──────────────────────────────────────────
-    logger.info("\n[Publishing Bridge] Running Publishing Smoke Test on Pilot Run 1...")
-    pub_req = PublicationRequest(
-        run_id=pilot_runs[0].id,
-        platform="tiktok",
-        channel_id=f"channel_{CHANNEL_ID}",
-        title="Bí Mật Mộng Gỗ Kigumi #gocchiemnghiem #trietly",
-        description="Đỉnh cao trí tuệ không dùng một chiếc đinh của cổ nhân #shorts",
-    )
-    pub_res = publishing_bridge.request_publication(pub_req)
-    logger.info("Publishing attempt 1: Status = %s, Pub ID = %s", pub_res.status, pub_res.publication_id)
-    assert pub_res.status == PublicationStatus.SIMULATED_PUBLISHED, f"Expected SIMULATED_PUBLISHED, got {pub_res.status}"
-
-    # Verify idempotency deduplication
-    logger.info("[Publishing Bridge] Testing Idempotency Deduplication...")
-    dup_res = publishing_bridge.request_publication(pub_req)
-    logger.info("Duplicate attempt: Status = %s, Pub ID = %s (Identical: %s)", dup_res.status, dup_res.publication_id, dup_res.publication_id == pub_res.publication_id)
-    assert dup_res.publication_id == pub_res.publication_id
-    assert dup_res.idempotency_key == pub_res.idempotency_key
+    logger.info("Publication not requested: scripted fixtures have no real operator approval")
 
     # ── Compile Pilot Production Report ───────────────────────────────────────
-    logger.info("\n[Report Compiler] Compiling Comprehensive Real Channel Pilot Report...")
+    logger.info("\n[Report Compiler] Compiling report; FIXTURE runs are excluded from pilot evidence...")
     report = pilot_learning_service.compile_pilot_report(
         run_ids=[r.id for r in pilot_runs],
         channel_id=CHANNEL_ID,
     )
+    if report.get('status') == 'NO_DATA':
+        logger.info("No real pilot evidence: %s", report['notes'])
+        return
 
     logger.info("=" * 80)
     logger.info("PILOT PRODUCTION REPORT SUMMARY")
@@ -643,7 +588,7 @@ async def main():
     logger.info("First-Pass QC Passes: %d (%.1f%%)", report["summary"]["first_pass_qc_passes"], report["summary"]["first_pass_qc_rate_pct"])
     logger.info("Approved Runs: %d (%.1f%%)", report["summary"]["approved_runs"], report["summary"]["approval_rate_pct"])
     logger.info("First-Pass Approvals: %d", report["summary"]["first_pass_approvals"])
-    logger.info("Cost Per Video: $%.4f | Cost Per Minute: $%.4f", report["cost_accounting"]["cost_per_video_usd"], report["cost_accounting"]["cost_per_output_minute_usd"])
+    logger.info("Recorded cost/video (None = incomplete): %s | cost/minute: %s", report["cost_accounting"]["cost_per_video_usd"], report["cost_accounting"]["cost_per_output_minute_usd"])
     logger.info("Total Interventions: %d (Rate: %.2f)", report["manual_interventions"]["total_interventions"], report["manual_interventions"]["average_intervention_rate"])
     logger.info("Interventions by Type: %s", report["manual_interventions"]["by_type"])
     logger.info("Scene Feedback Summary: %s", report["scene_feedback_summary"])
@@ -652,7 +597,7 @@ async def main():
     logger.info("Final Recommendation: %s", report["final_evaluation"]["recommendation"])
     logger.info("Justification: %s", report["final_evaluation"]["justification"])
     logger.info("Action Items: %s", report["final_evaluation"]["action_items"])
-    logger.info("Report JSON saved to: scripts/pilot_production_report.json")
+    logger.info("Report compiled; persistence is owned by PilotLearningService")
     logger.info("=" * 80)
 
 

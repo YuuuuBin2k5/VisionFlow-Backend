@@ -1,9 +1,8 @@
 import json
-import os
 import re
 from pathlib import Path
 
-from worker.config import GEMINI_API_KEY
+from worker.services.guarded_text_provider import WorkerProviderGateError
 
 
 class MusicViralSegmentAdvisor:
@@ -13,59 +12,10 @@ class MusicViralSegmentAdvisor:
     """
 
     def suggest_segment(self, audio_path: str, song_title: str = "", artist_name: str = "") -> dict | None:
-        if not GEMINI_API_KEY:
-            return None
-
-        source = Path(audio_path)
-        if not source.exists():
-            raise RuntimeError(f"Không tìm thấy file audio để Gemini phân tích đoạn viral: {audio_path}")
-
-        from google import genai
-
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        uploaded = client.files.upload(file=str(source))
-        prompt = (
-            "Bạn là editor TikTok chuyên chọn đoạn viral của bài nhạc. "
-            f"Bài hát: {song_title or 'không rõ'} - {artist_name or 'không rõ'}. "
-            "Nghe file audio và trả về JSON object duy nhất với các khóa: "
-            "start, end, peak_start, peak_end, reason. "
-            "start/end là đoạn nên dùng cho video edit, tính bằng giây trên file gốc. "
-            "Đoạn phải bao trọn hook/điệp khúc/drop, không cắt cụt lúc đang hay. "
-            "Ưu tiên tối thiểu 30 giây; nếu đoạn viral dài hơn, end có thể dài hơn. "
-            "Chỉ trả JSON hợp lệ, không markdown."
-        )
-        errors = []
-        try:
-            for model_name in self._candidate_models():
-                try:
-                    response = client.models.generate_content(model=model_name, contents=[uploaded, prompt])
-                    text = getattr(response, "text", "") or ""
-                    parsed = self._extract_json_object(text)
-                    return self._normalize_hint(parsed, model_name)
-                except Exception as exc:
-                    errors.append(f"{model_name}: {exc}")
-        finally:
-            try:
-                client.files.delete(name=uploaded.name)
-            except Exception:
-                pass
-
-        raise RuntimeError("Gemini không gợi ý được đoạn viral: " + " | ".join(errors))
-
-    def _candidate_models(self) -> list:
-        raw = [
-            os.environ.get("GEMINI_AUDIO_MODEL"),
-            os.environ.get("GEMINI_MODEL"),
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
-        ]
-        candidates = []
-        for name in raw:
-            if name and name not in candidates:
-                candidates.append(name)
-        return candidates
+        # Audio upload, token preflight and billing meter are not integrated.
+        # Block before any file upload/network action; local signal analysis is
+        # the caller's existing optional alternative, not an AI verification.
+        raise WorkerProviderGateError('WORKER_AUDIO_METER_REQUIRED')
 
     def _extract_json_object(self, text: str) -> dict:
         match = re.search(r"\{[\s\S]*\}", text)

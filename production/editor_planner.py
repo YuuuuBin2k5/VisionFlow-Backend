@@ -458,7 +458,7 @@ class EditorPlanner:
                 transition_out=transition_out,
                 transition_duration_sec=trans_dur,
                 motion_effect=motion_effect,
-                match_score=cand.composite_score,
+                match_score=None if cand.composite_score == 0 and not cand.score_source else cand.composite_score,
                 is_locked=cand.is_locked,
                 is_graphic_fallback=(cand.provider == "graphic_fallback"),
                 fallback_policy=(ShortAssetFallbackPolicy.GRAPHIC_FALLBACK if cand.provider == "graphic_fallback" else None),

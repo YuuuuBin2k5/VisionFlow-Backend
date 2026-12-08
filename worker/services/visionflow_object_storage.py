@@ -31,7 +31,7 @@ def validate_object_store_endpoint(endpoint: str) -> str:
     except ValueError:
         valid = False
     if not valid:
-        raise ValueError('OBJECT_STORE_ENDPOINT_INVALID: R2 API endpoint must not contain a bucket path. Bucket must be configured separately.')
+        raise ValueError('OBJECT_STORE_ENDPOINT_INVALID: Configure an HTTPS API origin and a separate bucket name.')
     return endpoint.rstrip('/')
 
 
@@ -70,10 +70,13 @@ class S3CompatibleObjectStorage:
     def __init__(self, settings: VisionFlowObjectStorageSettings) -> None:
         if boto3 is None:
             raise ValueError("boto3 package is missing. Install via 'pip install boto3'")
+        from botocore.config import Config
+
         self._settings = settings
         self._client = boto3.client(
             "s3", endpoint_url=settings.endpoint, region_name=settings.region,
             aws_access_key_id=settings.access_key_id, aws_secret_access_key=settings.secret_access_key,
+            config=Config(signature_version="s3v4"),
         )
 
     def put_file(self, object_key: str, source_path: str, *, content_type: str) -> dict[str, object]:

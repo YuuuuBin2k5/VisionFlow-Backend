@@ -117,19 +117,8 @@ def sanitize_safe_filename(raw_name: str, default_ext: str = ".mp4") -> str:
 # ---------------------------------------------------------------------------
 
 def get_ffprobe_binary() -> str:
-    # First check system PATH
-    sys_probe = shutil.which("ffprobe")
-    if sys_probe and os.path.exists(sys_probe):
-        return sys_probe
-    try:
-        import imageio_ffmpeg
-        ffmpeg_dir = os.path.dirname(imageio_ffmpeg.get_ffmpeg_exe())
-        ffprobe_cand = os.path.join(ffmpeg_dir, "ffprobe.exe")
-        if os.path.exists(ffprobe_cand):
-            return ffprobe_cand
-    except Exception:
-        pass
-    return "ffprobe"
+    from worker.config.render_profile import resolve_ffprobe_exe
+    return resolve_ffprobe_exe().strip('"')
 
 
 def probe_media(file_path: Path) -> Dict[str, Any]:
@@ -285,7 +274,17 @@ class UploadedFileProvider(SourceProvider):
         return False
 
     def resolve_to_local_file(self, source_input: SourceInput) -> Path:
-        target_path = Path(source_input.file_ref or source_input.uri)
+        raw_path = str(source_input.file_ref or source_input.uri or '')
+        # Reject UNC/device paths before resolve()/exists() can contact SMB or a
+        # Windows device. Remote imports belong to the bounded HTTP provider.
+        if raw_path.startswith(('\\\\', '//')) or '\x00' in raw_path or re.match(r'^[A-Za-z]:[^\\/]', raw_path):
+            raise SecurityValidationError('Network, device and drive-relative file paths are not allowed')
+        target_path = Path(raw_path)
+        from production.tenant_scope import current_scope, upload_root
+        if current_scope() and not target_path.resolve().is_relative_to(upload_root()):
+            owned = get_source_repository().get(source_input.source_id)
+            if not owned or not owned.storage_ref or Path(owned.storage_ref).resolve() != target_path.resolve():
+                raise SecurityValidationError('Local media must be an upload or source owned by this organization')
         if not target_path.exists():
             raise FileNotFoundError(f"Local file does not exist: {target_path}")
         return target_path
@@ -374,6 +373,8 @@ class SourceIngestService:
 
         fast_fp = compute_fast_fingerprint(local_file, metadata)
         canonical_fp = compute_canonical_fingerprint(local_file)
+        from production.tenant_scope import scoped_fingerprint
+        fast_fp, canonical_fp = scoped_fingerprint(fast_fp), scoped_fingerprint(canonical_fp)
 
         # Deduplication check: Tier 1 fast lookup + Tier 2 full canonical verification
         existing = self.repository.get_by_fingerprint(canonical_fp)

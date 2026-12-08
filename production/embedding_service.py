@@ -32,7 +32,7 @@ import numpy as np
 import yaml
 
 from production.config_loader import config_loader
-from production.credential_resolver import get_gemini_api_key
+from production.credential_resolver import get_gemini_api_key, ScopedProviderCredential
 from production.contracts import (
     RetrievalMode,
     RightsState,
@@ -126,7 +126,7 @@ class EmbeddingProvider(ABC):
         pass
 
 
-class GeminiEmbeddingProvider(EmbeddingProvider):
+class GeminiEmbeddingProvider(ScopedProviderCredential, EmbeddingProvider):
     """
     Cloud semantic vector provider using Google Gemini GenAI SDK.
     Supports logical model routing: gemini-embedding-2 (primary) or gemini-embedding-001.
@@ -138,7 +138,7 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         fallback_model: str = "gemini-embedding-001",
         dimensions: int = 768,
     ):
-        self.api_key = api_key or get_gemini_api_key()
+        self.api_key = api_key
         self._model_name = model_name
         self._fallback_model = fallback_model
         self._dimensions = dimensions
@@ -164,30 +164,30 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         return res[0] if res else []
 
     def embed_batch(self, texts: List[str]) -> List[List[float]]:
-        if not self.api_key:
-            raise ValueError("GEMINI_API_KEY not configured")
+        from production.provider_routing import create_gemini_client
+        from google.genai import types
+        client = create_gemini_client(self.api_key)
         try:
-            from google import genai
-            client = genai.Client(api_key=self.api_key)
             result = []
-            for t in texts:
-                content_str = t.strip() or "scene"
-                try:
-                    resp = client.models.embed_content(
-                        model=self._model_name,
-                        contents=content_str,
-                    )
-                except Exception:
-                    # Fallback to secondary model if primary unavailable
-                    resp = client.models.embed_content(
-                        model=self._fallback_model,
-                        contents=content_str,
-                    )
-                result.append(resp.embedding.values)
+            # Embedding 2 aggregates a list of inputs; send one scene per call
+            # to preserve one vector per scene in this synchronous adapter.
+            for text in texts:
+                response = client.models.embed_content(model=self._model_name,
+                    contents=text.strip() or 'scene',
+                    config=types.EmbedContentConfig(output_dimensionality=self._dimensions))
+                embeddings = response.embeddings or []
+                if len(embeddings) != 1:
+                    raise ValueError('EMBEDDING_RESPONSE_COUNT_MISMATCH')
+                vector = list(embeddings[0].values or [])
+                if (len(vector) != self._dimensions or not all(math.isfinite(v) for v in vector)
+                        or not any(vector)):
+                    raise ValueError('EMBEDDING_VECTOR_INVALID')
+                result.append(vector)
             return result
-        except Exception as e:
-            # Zero secret logging: Never expose api key fragments in errors
-            raise ValueError(f"Gemini embedding failed: {e}") from e
+        except Exception as error:
+            raise ValueError('Gemini embedding failed') from error
+        finally:
+            client.close()
 
 
 class HashedLexicalEmbeddingProvider(EmbeddingProvider):
@@ -378,42 +378,66 @@ class EmbeddingService:
             model_name=offline_cfg.get("model", "hashed-lexical-v1"),
         )
 
-        has_gemini_key = bool(get_gemini_api_key())
-        if has_gemini_key:
-            self.cloud_provider: Optional[EmbeddingProvider] = GeminiEmbeddingProvider(
-                model_name=primary_cfg.get("model", "gemini-embedding-2"),
-                fallback_model=fallback_cfg.get("model", "gemini-embedding-001"),
-                dimensions=primary_cfg.get("dimensions", 768),
-            )
-            self.primary_provider = self.cloud_provider
-        else:
-            self.cloud_provider = None
-            self.primary_provider = self.local_provider
+        self.cloud_provider = GeminiEmbeddingProvider(
+            model_name=primary_cfg.get('model', 'gemini-embedding-2'),
+            fallback_model=fallback_cfg.get('model', 'gemini-embedding-001'),
+            dimensions=primary_cfg.get('dimensions', 768))
+        self.fallback_cloud_provider = GeminiEmbeddingProvider(
+            model_name=fallback_cfg.get('model', 'gemini-embedding-001'),
+            dimensions=fallback_cfg.get('dimensions', 768))
+        self._primary_provider = None
 
-    def index_scene_embedding(
-        self,
-        scene: SourceSceneRecord,
-        provider: Optional[EmbeddingProvider] = None,
-    ) -> List[float]:
-        active_provider = provider or self.primary_provider
-        text_repr = synthesize_scene_text_representation(scene)
+    @property
+    def primary_provider(self):
+        if self._primary_provider is not None:
+            return self._primary_provider
+        from production.provider_routing import active_gemini_key
+        preferred = self.routing_config.get('scene_embedding', {}).get('primary', {}).get('provider', 'gemini')
+        return self.cloud_provider if preferred == 'gemini' and active_gemini_key() else self.local_provider
 
+    @primary_provider.setter
+    def primary_provider(self, provider):
+        self._primary_provider = provider
+
+    @staticmethod
+    def _model_unavailable(error):
+        while error is not None:
+            if getattr(error, 'code', None) == 404:
+                return True
+            error = error.__cause__
+        return False
+
+    def _embed_with_fallback(self, text, provider, role, allow_fallback=True):
+        from production.provider_routing import record_provider_event
+        def embed(active, reason=None):
+            vector = active.embed_text(text)
+            if len(vector) != active.dimensions or not all(math.isfinite(v) for v in vector):
+                raise ValueError('EMBEDDING_VECTOR_INVALID')
+            record_provider_event(role, active, reason=reason)
+            return vector, active
         try:
-            vector = active_provider.embed_text(text_repr)
-        except Exception:
-            # Fallback to local provider if cloud provider fails
-            active_provider = self.local_provider
-            vector = active_provider.embed_text(text_repr)
+            return embed(provider, 'LEXICAL_FALLBACK' if provider is self.local_provider else None)
+        except Exception as error:
+            record_provider_event(role, provider, outcome='FAILED', reason='PROVIDER_ERROR')
+            if not allow_fallback or provider is self.local_provider:
+                raise
+            # An alternate model owns its own vector namespace. Auth/quota/timeouts
+            # do not trigger another cloud request or rotate keys/projects.
+            if provider is self.cloud_provider and self._model_unavailable(error):
+                try:
+                    return embed(self.fallback_cloud_provider, 'MODEL_UNAVAILABLE')
+                except Exception:
+                    record_provider_event(role, self.fallback_cloud_provider, outcome='FAILED', reason='PROVIDER_ERROR')
+            return embed(self.local_provider, 'LEXICAL_FALLBACK')
 
-        self.embedding_repo.save_embedding(
-            scene_id=scene.id,
-            vector=vector,
-            text_repr=text_repr,
-            model_name=active_provider.model_name,
-            provider=active_provider.provider_name,
-            dimensions=active_provider.dimensions,
-            embedding_version="v1",
-        )
+    def index_scene_embedding(self, scene: SourceSceneRecord,
+                              provider: Optional[EmbeddingProvider] = None,
+                              allow_fallback: bool = True) -> List[float]:
+        text = synthesize_scene_text_representation(scene)
+        vector, active = self._embed_with_fallback(text, provider or self.primary_provider, 'embedding', allow_fallback)
+        self.embedding_repo.save_embedding(scene_id=scene.id, vector=vector, text_repr=text,
+            model_name=active.model_name, provider=active.provider_name,
+            dimensions=active.dimensions, embedding_version='v1')
         return vector
 
     def search_scenes(
@@ -442,14 +466,9 @@ class EmbeddingService:
             VietnameseQueryTranslationBridge.translate_and_enrich(query)
         )
 
-        # Embed query text (using normalized cross-lingual representation)
-        try:
-            query_vector = active_provider.embed_text(query_normalized)
-            used_mode = active_provider.retrieval_mode
-        except Exception:
-            active_provider = self.local_provider
-            query_vector = active_provider.embed_text(query_normalized)
-            used_mode = RetrievalMode.LEXICAL_FALLBACK
+        from production.provider_routing import record_provider_event
+        query_vector, active_provider = self._embed_with_fallback(query_normalized, active_provider, 'query_embedding')
+        used_mode = active_provider.retrieval_mode
 
         candidates = self.scene_repo.list_candidates(filters, limit=200)
         if not candidates:
@@ -462,16 +481,30 @@ class EmbeddingService:
         t_vec_start = time.perf_counter()
 
         # Ensure candidates are indexed in the active model space
-        for scn in candidates:
-            existing_vec = self.embedding_repo.get_embedding(
-                scn.id,
-                provider=active_provider.provider_name,
-                model=active_provider.model_name,
-                dimensions=active_provider.dimensions,
-                embedding_version="v1",
-            )
-            if not existing_vec:
-                self.index_scene_embedding(scn, provider=active_provider)
+        def ensure_indexed(provider):
+            for scn in candidates:
+                existing = self.embedding_repo.get_embedding(scn.id, provider=provider.provider_name,
+                    model=provider.model_name, dimensions=provider.dimensions, embedding_version='v1')
+                if not existing or len(existing) != provider.dimensions or not all(math.isfinite(v) for v in existing):
+                    self.index_scene_embedding(scn, provider=provider, allow_fallback=False)
+        try:
+            ensure_indexed(active_provider)
+        except Exception as error:
+            if active_provider is self.local_provider:
+                raise
+            alternate = (self.fallback_cloud_provider if active_provider is self.cloud_provider and self._model_unavailable(error)
+                         else self.local_provider)
+            query_vector, active_provider = self._embed_with_fallback(query_normalized, alternate, 'query_embedding')
+            used_mode = active_provider.retrieval_mode
+            record_provider_event('query_embedding', active_provider, reason='CANDIDATE_EMBEDDING_FAILED')
+            try:
+                ensure_indexed(active_provider)
+            except Exception:
+                if active_provider is self.local_provider:
+                    raise
+                query_vector, active_provider = self._embed_with_fallback(query_normalized, self.local_provider, 'query_embedding')
+                used_mode = active_provider.retrieval_mode
+                ensure_indexed(active_provider)
 
         # Search similar via repository using strict model and dimensions
         stage_a_matches = self.embedding_repo.search_similar(

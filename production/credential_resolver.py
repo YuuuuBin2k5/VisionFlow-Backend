@@ -18,56 +18,47 @@ import hashlib
 import logging
 import os
 import time
-from typing import Dict, List, Optional, Tuple
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
 logger = logging.getLogger("visionflow.production.credential_resolver")
 
 # In-memory cache: provider -> (expiry_timestamp, list_of_decrypted_keys)
 _CACHE: Dict[str, Tuple[float, List[str]]] = {}
 _CACHE_TTL_SECONDS = 30.0
-
-DEFAULT_MASTER_KEY = "7c82c3c7ef23758b9ea79dfa58f4a3e3c66baea5c704f47bb920b7efcfce38b4"
-
+_CACHE_LOCK = threading.RLock()
+_CACHE_VERSION = 0
 
 def _build_fernet_ciphers() -> list[Any]:
-    """Builds Fernet ciphers from configured and default master encryption keys."""
-    ciphers = []
-    try:
-        from cryptography.fernet import Fernet
-    except ImportError:
-        return ciphers
-
-    # Try official ProviderCredentialCipher first
+    """Use only the configured encryption boundary; never a public default key."""
     try:
         from app.core.credential_cipher import ProviderCredentialCipher
-        ciphers.append(ProviderCredentialCipher.from_env()._fernet)
-    except Exception:
-        pass
-
-    raw_candidates = [
-        os.getenv("VISIONFLOW_CREDENTIAL_ENCRYPTION_KEY", "").strip(),
-        DEFAULT_MASTER_KEY,
-    ]
-    seen_keys = set()
-
-    for candidate in raw_candidates:
-        if not candidate:
-            continue
+        return [ProviderCredentialCipher.from_env()._fernet]
+    except ImportError:
+        # Standalone worker: same derivation/validation as ProviderCredentialCipher.
+        from cryptography.fernet import Fernet
+        raw = os.getenv("VISIONFLOW_CREDENTIAL_ENCRYPTION_KEY", "").strip()
+        if not raw:
+            return []
         try:
-            raw = candidate.encode("utf-8")
-            try:
-                material = base64.urlsafe_b64decode(candidate + "===")
-            except Exception:
-                material = raw
-            digest = hashlib.sha256(material if len(material) >= 32 else raw).digest()
-            fernet_key = base64.urlsafe_b64encode(digest)
-            if fernet_key not in seen_keys:
-                seen_keys.add(fernet_key)
-                ciphers.append(Fernet(fernet_key))
-        except Exception:
-            pass
+            material = base64.urlsafe_b64decode(raw + "===")
+            if len(material) < 32:
+                return []
+            return [Fernet(base64.urlsafe_b64encode(hashlib.sha256(material).digest()))]
+        except (ValueError, TypeError):
+            return []
+    except Exception:
+        return []
 
-    return ciphers
+
+def _organization_scope(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("A valid organization UUID is required for credential resolution") from exc
 
 
 def _decrypt_ciphertext(ciphertext: str, ciphers: list[Any]) -> Optional[str]:
@@ -84,6 +75,9 @@ def _decrypt_ciphertext(ciphertext: str, ciphers: list[Any]) -> Optional[str]:
 
 def _resolve_from_db(provider: str, organization_id: Optional[str] = None) -> List[str]:
     """Queries active credentials from PostgreSQL provider_credentials table."""
+    organization_id = _organization_scope(organization_id)
+    if not organization_id:
+        return []
     if os.getenv("VISIONFLOW_USE_DEV_REPOSITORIES") == "1":
         return []
 
@@ -103,20 +97,12 @@ def _resolve_from_db(provider: str, organization_id: Optional[str] = None) -> Li
             if provider.lower() == "gemini":
                 provider_list.append("google")
 
-            if organization_id:
-                stmt = text(
-                    "SELECT secret_ciphertext FROM provider_credentials "
-                    "WHERE provider = ANY(:providers) AND status = 'active' AND organization_id = :org_id "
-                    "ORDER BY priority ASC, created_at ASC"
-                )
-                rows = conn.execute(stmt, {"providers": provider_list, "org_id": organization_id}).fetchall()
-            else:
-                stmt = text(
-                    "SELECT secret_ciphertext FROM provider_credentials "
-                    "WHERE provider = ANY(:providers) AND status = 'active' "
-                    "ORDER BY priority ASC, created_at ASC"
-                )
-                rows = conn.execute(stmt, {"providers": provider_list}).fetchall()
+            stmt = text(
+                "SELECT secret_ciphertext FROM provider_credentials "
+                "WHERE provider = ANY(:providers) AND status = 'active' AND organization_id = :org_id "
+                "ORDER BY priority ASC, created_at ASC"
+            )
+            rows = conn.execute(stmt, {"providers": provider_list, "org_id": organization_id}).fetchall()
 
             for r in rows:
                 ct = r[0]
@@ -126,7 +112,7 @@ def _resolve_from_db(provider: str, organization_id: Optional[str] = None) -> Li
         if keys:
             return keys
     except Exception as sqla_err:
-        logger.debug(f"[CredentialResolver] SQLAlchemy query for {provider} note: {sqla_err}")
+        logger.debug("Credential lookup via SQLAlchemy failed: %s", type(sqla_err).__name__)
 
     # 2. Secondary fallback: direct psycopg connection if raw db_url is provided
     db_url = os.getenv("DIRECT_DATABASE_URL") or os.getenv("DATABASE_URL")
@@ -141,22 +127,18 @@ def _resolve_from_db(provider: str, organization_id: Optional[str] = None) -> Li
             conn = psycopg2.connect(conn_str, connect_timeout=5)
         except ImportError:
             import psycopg
-            conn = psycopg.connect(conn_str, timeout=5)
+            conn = psycopg.connect(conn_str, connect_timeout=5)
 
         with conn.cursor() as cur:
-            if organization_id:
-                cur.execute(
-                    "SELECT secret_ciphertext FROM provider_credentials "
-                    "WHERE provider IN ('gemini', 'google') AND status = 'active' AND organization_id = %s "
-                    "ORDER BY priority ASC, created_at ASC",
-                    (organization_id,),
-                )
-            else:
-                cur.execute(
-                    "SELECT secret_ciphertext FROM provider_credentials "
-                    "WHERE provider IN ('gemini', 'google') AND status = 'active' "
-                    "ORDER BY priority ASC, created_at ASC"
-                )
+            providers = [provider.lower()]
+            if provider.lower() == "gemini":
+                providers.append("google")
+            cur.execute(
+                "SELECT secret_ciphertext FROM provider_credentials "
+                "WHERE provider = ANY(%s) AND status = 'active' AND organization_id = %s "
+                "ORDER BY priority ASC, created_at ASC",
+                (providers, organization_id),
+            )
 
             rows = cur.fetchall()
             for r in rows:
@@ -165,7 +147,7 @@ def _resolve_from_db(provider: str, organization_id: Optional[str] = None) -> Li
                 if decrypted and decrypted not in keys:
                     keys.append(decrypted)
     except Exception as exc:
-        logger.debug(f"[CredentialResolver] Direct DB query for {provider} skipped or failed: {exc}")
+        logger.debug("Credential lookup via direct DB failed: %s", type(exc).__name__)
     finally:
         if conn:
             try:
@@ -195,6 +177,10 @@ def _resolve_from_env(provider: str) -> List[str]:
         val = os.getenv("PEXELS_API_KEY", "").strip()
         if val:
             keys.append(val)
+    elif prov == 'pixabay':
+        value = os.getenv('PIXABAY_API_KEY', '').strip()
+        if value:
+            keys.append(value)
     elif prov == "groq":
         val = os.getenv("GROQ_API_KEY", "").strip()
         if val:
@@ -219,25 +205,39 @@ def get_provider_keys(
     """
     Returns active credentials for the given provider:
     1. Active records from Database provider_credentials table (priority 1)
-    2. Environment variable fallbacks only if DB has no keys
+    2. Unscoped local/service calls use environment keys only. Scoped tenant
+       calls never fall back to deployment credentials or another organization.
     """
-    cache_key = f"{provider.lower()}:{organization_id or 'all'}"
+    from production.tenant_scope import current_scope
+    scope = current_scope()
+    if scope:
+        if organization_id is not None and _organization_scope(organization_id) != scope.organization_id:
+            raise ValueError("Credential organization differs from execution scope")
+        organization_id = scope.organization_id
+    organization_id = _organization_scope(organization_id)
+    cache_key = f"{provider.lower()}:{organization_id or 'environment'}"
     now = time.time()
 
-    if not bypass_cache and cache_key in _CACHE:
-        expiry, cached_keys = _CACHE[cache_key]
-        if now < expiry:
-            return list(cached_keys)
+    with _CACHE_LOCK:
+        version = _CACHE_VERSION
+        if not bypass_cache and cache_key in _CACHE:
+            expiry, cached_keys = _CACHE[cache_key]
+            if now < expiry:
+                return list(cached_keys)
 
     # 1. DB Vault keys (ưu tiên hàng đầu từ database)
     db_keys = _resolve_from_db(provider, organization_id)
     if db_keys:
-        _CACHE[cache_key] = (now + _CACHE_TTL_SECONDS, db_keys)
+        with _CACHE_LOCK:
+            if version == _CACHE_VERSION:
+                _CACHE[cache_key] = (now + _CACHE_TTL_SECONDS, db_keys)
         return list(db_keys)
 
     # 2. Env keys (chỉ fallback nếu database hoàn toàn không có key)
-    env_keys = _resolve_from_env(provider)
-    _CACHE[cache_key] = (now + _CACHE_TTL_SECONDS, env_keys)
+    env_keys = _resolve_from_env(provider) if organization_id is None else []
+    with _CACHE_LOCK:
+        if version == _CACHE_VERSION:
+            _CACHE[cache_key] = (now + _CACHE_TTL_SECONDS, env_keys)
     return list(env_keys)
 
 
@@ -284,6 +284,41 @@ def require_provider_key(
     return key
 
 
-def clear_credential_cache() -> None:
+def clear_credential_cache(provider: Optional[str] = None, organization_id: Optional[str] = None) -> None:
     """Manually invalidates the in-memory credential cache."""
-    _CACHE.clear()
+    global _CACHE_VERSION
+    with _CACHE_LOCK:
+        _CACHE_VERSION += 1
+        if provider is None and organization_id is None:
+            _CACHE.clear()
+            return
+        org = _organization_scope(organization_id)
+        if org is None:
+            raise ValueError('Organization required for targeted invalidation')
+        aliases = {'gemini', 'google'} if provider in {'gemini', 'google'} else {provider}
+        for key in list(_CACHE):
+            cached_provider, cached_org = key.split(':', 1)
+            if cached_org == org and (provider is None or cached_provider in aliases):
+                del _CACHE[key]
+
+
+class ScopedProviderCredential:
+    """Long-lived adapters resolve the current job's credential at use time.
+
+    An explicitly supplied/local key is retained for unscoped tooling only. It
+    must never become a fallback for a tenant missing a vault credential.
+    """
+    credential_provider = "gemini"
+
+    @property
+    def api_key(self) -> Optional[str]:
+        from production.tenant_scope import current_scope
+        scope = current_scope()
+        organization = getattr(self, 'organization_id', None)
+        if scope or organization:
+            return get_provider_key(self.credential_provider, organization)
+        return getattr(self, '_configured_api_key', None) or get_provider_key(self.credential_provider)
+
+    @api_key.setter
+    def api_key(self, value: Optional[str]) -> None:
+        self._configured_api_key = value

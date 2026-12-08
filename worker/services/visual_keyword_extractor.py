@@ -3,15 +3,7 @@ import json
 import random
 from typing import List
 
-try:
-    from google import genai
-except ImportError:
-    try:
-        import google.generativeai as genai
-    except ImportError:
-        genai = None
-
-from worker.config import GEMINI_API_KEYS
+from worker.services.guarded_text_provider import generate_guarded_text
 
 
 class VisualKeywordExtractor:
@@ -44,13 +36,8 @@ class VisualKeywordExtractor:
     }
 
     def __init__(self):
-        self.api_keys = [k for k in GEMINI_API_KEYS if k and k != "YOUR_GEMINI_API_KEY_HERE"]
+        # Kept for legacy fixtures; credentials and clients are never cached here.
         self.client = None
-        if self.api_keys and genai is not None:
-            try:
-                self.client = genai.Client(api_key=self.api_keys[0])
-            except Exception as exc:
-                print(f"[VisualKeywordExtractor Warning] Gemini Client init fallback: {exc}")
 
     def extract_keywords(self, prompt: str, scene_index: int = 1) -> List[str]:
         """
@@ -62,14 +49,14 @@ class VisualKeywordExtractor:
             return ["aesthetic vertical", "nature vertical", "abstract vertical"]
 
         # 1. Thử dùng Gemini AI để sinh từ khóa stock chuẩn
-        if self.client:
-            try:
-                ai_keywords = self._extract_with_gemini(prompt_clean)
-                if ai_keywords:
-                    print(f"[VisualKeywordExtractor Gemini] Scene #{scene_index} -> {ai_keywords}")
-                    return ai_keywords
-            except Exception as err:
-                print(f"[VisualKeywordExtractor Warning] Gemini AI extraction failed: {err}")
+        try:
+            ai_keywords = self._extract_with_gemini(prompt_clean)
+            if ai_keywords:
+                return ai_keywords
+        except Exception:
+            # Optional search hints have an explicit local heuristic below.
+            # No SDK exception body, key or prompt is logged.
+            pass
 
         # 2. Heuristic NLP Fallback
         heuristic_keywords = self._extract_with_heuristics(prompt_clean)
@@ -86,18 +73,11 @@ class VisualKeywordExtractor:
             "Return JSON format: [\"query1\", \"query2\", \"query3\"]"
         )
 
-        response = self.client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=f"Extract 3 stock video search queries for this scene:\n\"{prompt}\"",
-            config={"response_mime_type": "application/json"}
-        )
-
-        if response and response.text:
-            text = response.text.strip()
-            data = json.loads(text)
-            if isinstance(data, list) and len(data) > 0:
-                cleaned = [re.sub(r'[^a-zA-Z0-9\s]', '', str(q)).strip() for q in data if q]
-                return [q for q in cleaned if q][:3]
+        text, _ = generate_guarded_text(system_instruction + '\nScene: ' + prompt, 'legacy_visual_keywords')
+        data = json.loads(text)
+        if isinstance(data, list) and data:
+            cleaned = [re.sub(r'[^a-zA-Z0-9\s]', '', str(q)).strip() for q in data if q]
+            return [q for q in cleaned if q][:3]
 
         return []
 

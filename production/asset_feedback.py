@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from pydantic import BaseModel, Field, model_validator
+from production.tenant_scope import scoped_path
 
 
 DEFAULT_FEEDBACK_PATH = Path(__file__).resolve().parent / ".asset_feedback_storage" / "feedback.jsonl"
@@ -140,8 +141,12 @@ class InMemoryAssetFeedbackRepository(AssetFeedbackRepository):
 class JsonlAssetFeedbackRepository(AssetFeedbackRepository):
     def __init__(self, path: Path | None = None):
         configured = os.getenv("VISIONFLOW_ASSET_FEEDBACK_PATH")
-        self.path = path or (Path(configured) if configured else DEFAULT_FEEDBACK_PATH)
+        self._base_path = path or (Path(configured) if configured else DEFAULT_FEEDBACK_PATH)
         self._lock = threading.RLock()
+
+    @property
+    def path(self) -> Path:
+        return scoped_path(self._base_path)
 
     def append(self, record: AssetFeedbackRecord) -> AssetFeedbackRecord:
         with self._lock:
@@ -164,8 +169,12 @@ class JsonlAssetFeedbackRepository(AssetFeedbackRepository):
 class RankingConfigStore:
     def __init__(self, path: Path | None = None):
         configured = os.getenv("VISIONFLOW_RANKING_CONFIG_PATH")
-        self.path = path or (Path(configured) if configured else DEFAULT_CONFIG_PATH)
+        self._base_path = path or (Path(configured) if configured else DEFAULT_CONFIG_PATH)
         self._lock = threading.RLock()
+
+    @property
+    def path(self) -> Path:
+        return scoped_path(self._base_path)
 
     def append(self, config: RankingConfigVersion) -> RankingConfigVersion:
         with self._lock:

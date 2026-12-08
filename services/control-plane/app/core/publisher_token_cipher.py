@@ -54,6 +54,13 @@ class PublisherTokenCipher:
             raise ValueError("refresh token is required")
         return self._primary.encrypt(refresh_token.encode("utf-8")).decode("ascii")
 
+    @classmethod
+    def for_upload_sessions(cls) -> "PublisherTokenCipher":
+        fernet = _build_fernet(os.getenv("VISIONFLOW_PUBLISHER_TOKEN_ENCRYPTION_KEY", ""))
+        if fernet is None:
+            raise ConfigurationError("An explicit publisher encryption key is required for upload recovery")
+        return cls(fernet)
+
     def decrypt(self, ciphertext: str) -> str:
         text = ciphertext.strip()
         if text.startswith("1//") or text.startswith("ya29."):

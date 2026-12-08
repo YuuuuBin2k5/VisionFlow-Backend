@@ -55,18 +55,19 @@ class ScriptProvider(ABC):
         pass
 
 
-from production.credential_resolver import get_gemini_api_key
+from production.credential_resolver import get_gemini_api_key, ScopedProviderCredential
 
 
-class GeminiScriptProvider(ScriptProvider):
+class GeminiScriptProvider(ScopedProviderCredential, ScriptProvider):
     """
     Cloud script generation provider using Google Gemini GenAI SDK.
     Generates natural Vietnamese scene-level voiceover grounded in StoryPlan beats,
     populating fact_refs to maintain strict claim-to-evidence provenance.
     """
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.5-flash"):
-        self.api_key = api_key or get_gemini_api_key()
-        self.model_name = model_name
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
+        self.api_key = api_key
+        from production.provider_routing import gemini_model
+        self.model_name = model_name or gemini_model('script')
 
     def generate_script(
         self,
@@ -76,11 +77,12 @@ class GeminiScriptProvider(ScriptProvider):
         target_wps: float = DEFAULT_WORDS_PER_SECOND,
         editorial_feedback: Optional[List[str]] = None,
     ) -> ScriptPlan:
-        if not self.api_key:
+        key = self.api_key
+        if not key:
             raise ValueError("GEMINI_API_KEY not configured")
 
-        from google import genai
-        client = genai.Client(api_key=self.api_key)
+        from production.provider_routing import create_gemini_client, gemini_generation_config
+        client = create_gemini_client(key)
 
         beats_text = "\n".join(
             f"- [{b.beat_id}] ({b.beat_type}, {b.estimated_duration_sec}s): {b.summary} (Visual opportunity: {b.visual_opportunity})"
@@ -200,6 +202,7 @@ MANDATORY RULES:
             resp = client.models.generate_content(
                 model=self.model_name,
                 contents=prompt,
+                config=gemini_generation_config('script', self.model_name),
             )
             raw_text = resp.text.strip()
             if raw_text.startswith("```"):
@@ -246,7 +249,9 @@ MANDATORY RULES:
                 hook_word_count=hook_words,
             )
         except Exception as e:
-            raise ValueError(f"Gemini script generation failed: {e}") from e
+            raise ValueError("Gemini script generation failed") from e
+        finally:
+            client.close()
 
 
 class LocalScriptProvider(ScriptProvider):
@@ -358,13 +363,7 @@ class LocalScriptProvider(ScriptProvider):
 
 class ScriptEngine:
     def __init__(self, provider: Optional[ScriptProvider] = None):
-        if provider is not None:
-            self.provider = provider
-        elif get_gemini_api_key():
-            self.provider = GeminiScriptProvider()
-        else:
-            self.provider = LocalScriptProvider()
-
+        self.provider = provider  # Explicit dependency injection remains supported.
         self.local_fallback = LocalScriptProvider()
 
     def generate_script_plan(
@@ -375,23 +374,9 @@ class ScriptEngine:
         target_wps: float = DEFAULT_WORDS_PER_SECOND,
         editorial_feedback: Optional[List[str]] = None,
     ) -> ScriptPlan:
-        try:
-            return self.provider.generate_script(
-                story_plan=story_plan,
-                fact_pack=fact_pack,
-                language=language,
-                target_wps=target_wps,
-                editorial_feedback=editorial_feedback,
-            )
-        except Exception as e:
-            logger.warning(f"Primary script provider failed ({e}). Using local fallback.")
-            return self.local_fallback.generate_script(
-                story_plan=story_plan,
-                fact_pack=fact_pack,
-                language=language,
-                target_wps=target_wps,
-                editorial_feedback=editorial_feedback,
-            )
+        from production.provider_routing import invoke_gemini
+        return invoke_gemini('script', self.provider, GeminiScriptProvider, self.local_fallback,
+                             'generate_script', story_plan=story_plan, fact_pack=fact_pack, language=language, target_wps=target_wps, editorial_feedback=editorial_feedback)
 
 
 script_engine = ScriptEngine()

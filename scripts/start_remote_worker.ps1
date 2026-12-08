@@ -11,8 +11,20 @@ if (-not $ApiBaseUrl) { throw 'Provide -ApiBaseUrl or VISIONFLOW_API_BASE_URL (H
 $backendDir = Split-Path -Parent $PSScriptRoot
 $pythonExe = Join-Path $backendDir 'venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonExe)) { throw 'Backend virtualenv Python is missing.' }
-$workerSecure = ConvertTo-SecureString -String ((Get-Content -Raw -LiteralPath $TokenFile).Trim())
-$env:VISIONFLOW_WORKER_TOKEN = [System.Net.NetworkCredential]::new('', $workerSecure).Password
+if (-not (Test-Path -LiteralPath $TokenFile -PathType Leaf)) { throw "Worker token file is missing: $TokenFile" }
+$tokenPayload = (Get-Content -Raw -LiteralPath $TokenFile).Trim()
+try {
+    $workerSecure = ConvertTo-SecureString -String $tokenPayload
+} catch {
+    throw 'Could not decrypt the worker token for this Windows account. Recreate the DPAPI token file under the account that runs this worker.'
+}
+$workerToken = [System.Net.NetworkCredential]::new('', $workerSecure).Password
+if ($workerToken.Length -lt 32) {
+    Remove-Variable workerToken -ErrorAction SilentlyContinue
+    Remove-Variable workerSecure -ErrorAction SilentlyContinue
+    throw 'The worker token must contain at least 32 characters.'
+}
+$env:VISIONFLOW_WORKER_TOKEN = $workerToken
 $env:VISIONFLOW_API_BASE_URL = $ApiBaseUrl
 $env:VISIONFLOW_WORKER_ID = $WorkerId
 $env:VISIONFLOW_WORKER_WORK_DIR = $WorkDir
@@ -26,7 +38,9 @@ try {
     $workerExit = $LASTEXITCODE
 } finally {
     Remove-Item Env:VISIONFLOW_WORKER_TOKEN -ErrorAction SilentlyContinue
+    Remove-Variable workerToken -ErrorAction SilentlyContinue
     Remove-Variable workerSecure -ErrorAction SilentlyContinue
+    Remove-Variable tokenPayload -ErrorAction SilentlyContinue
     Pop-Location
 }
 exit $workerExit

@@ -78,6 +78,7 @@ class StandardRenderStrategy(RenderStrategy):
         music_mood = "educational"
         content_category = ""
         is_long_philosophy = False
+        existing_metadata = {}
         ENGLISH_VOICE_KEYS = {"adam", "eleven-adam", "edge-en-guy", "edge-en-jenny", "edge-en-adam", "edge-en-christopher", "eleven-marcus"}
 
         if job.get("scenes_layout_json"):
@@ -85,7 +86,7 @@ class StandardRenderStrategy(RenderStrategy):
                 existing = job["scenes_layout_json"]
                 existing = json.loads(existing) if isinstance(existing, str) else existing
                 if isinstance(existing, dict):
-                    existing_metadata = existing
+                    existing_metadata = dict(existing)
                     music_mood = existing.get("music_mood", "educational")
                     content_category = existing.get("content_category", "")
                     is_long_philosophy = existing.get("is_long_philosophy", False)

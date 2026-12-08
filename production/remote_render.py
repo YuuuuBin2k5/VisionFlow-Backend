@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from production.artifact_storage import get_artifact_storage
@@ -26,11 +26,11 @@ def remote_render_enabled() -> bool:
             or os.getenv("VISIONFLOW_RENDER_TARGET", "").upper() == "REMOTE_PERSONAL_WORKER")
 
 
-def build_portable_manifest(spec, job_id, storage) -> PortableRenderManifest:
+def build_portable_manifest(spec, job_id, storage, *, visual_receipts: dict | None = None) -> PortableRenderManifest:
     """Upload every local renderer dependency; transport never inherits local paths."""
     artifacts = []
     with tempfile.TemporaryDirectory(prefix="visionflow-handoff-") as temporary:
-        def upload(source, role):
+        def upload(source, role, receipt=None):
             source = str(source)
             path = Path(source)
             if source.startswith(("https://", "http://")):
@@ -72,11 +72,18 @@ def build_portable_manifest(spec, job_id, storage) -> PortableRenderManifest:
             PortableArtifact.model_validate(item)
             storage.put_file(ref, path, mime)
             artifacts.append(item)
+            if receipt is not None and visual_receipts is not None:
+                from production.render_rights import matching_visual_receipt
+
+                matched = matching_visual_receipt(receipt, digest)
+                if matched:
+                    visual_receipts[aid] = matched
             return aid
 
         render_spec = {
             "duration_seconds": spec.duration_seconds, "width": spec.width, "height": spec.height, "fps": spec.fps,
-            "video_sources": [{"artifact_id": upload(v["file_path"], "VIDEO"), "duration": v["duration"]} for v in spec.video_sources],
+            "video_sources": [{"artifact_id": upload(v["file_path"], "VIDEO", v.get("rights_receipt")),
+                               "duration": v["duration"]} for v in spec.video_sources],
             "audio_sources": [upload(a, "TTS") for a in spec.audio_sources],
             "bgm_artifact_id": upload(spec.bgm_path, "MUSIC") if spec.bgm_path else None,
             "subtitles_artifact_id": upload(spec.subtitles_ass_path, "SUBTITLE") if spec.subtitles_ass_path else None,
@@ -87,60 +94,137 @@ def build_portable_manifest(spec, job_id, storage) -> PortableRenderManifest:
     return PortableRenderManifest(job_id=job_id, run_id=spec.run_id, render_spec=render_spec, artifacts=artifacts)
 
 
-def enqueue_remote_render(run: ProductionRun, *, session=None, storage=None, spec=None):
+def _cache_remote_run(run):
+    from production.repositories.run_repository import run_repository
+    try:
+        run_repository.update(run)
+    except OSError:
+        logger.warning("Local run cache unavailable for %s; PostgreSQL commit retained", run.id)
+    except ValueError as exc:
+        if str(exc) != 'STALE_RUN_REVISION':
+            raise
+        logger.warning('Newer local cache revision retained for %s; remote reads use PostgreSQL', run.id)
+
+
+def _adopt_render_state(target, source):
+    # Preserve the caller's stage objects: the orchestrator owns its attempt.
+    for field in ('status', 'current_stage', 'review_revision', 'render_artifact',
+                  'output_video_url', 'quality_report', 'quality_score', 'human_review',
+                  'publication_status', 'error_message', 'provider_execution'):
+        setattr(target, field, getattr(source, field))
+
+
+def enqueue_remote_render(
+    run: ProductionRun, *, session=None, storage=None, spec=None, retry_failed=False, authorize_dispatch=None,
+):
     from app.infrastructure.database import get_engine
-    from app.infrastructure.render_job_repository import get_render_job_repository
+    from app.infrastructure.models import RenderJob
+    from app.infrastructure.render_job_repository import get_render_job_repository, ACTIVE, CLAIMABLE
     from production.render_handoff import render_handoff
     from production.repositories.run_repository import run_repository
+    from production.review_actions import guard_review_transaction
+    from production.tenant_scope import owns, current_scope
+    from production.contracts import PublicationStatus
 
+    if not owns(run.organization_id):
+        raise PermissionError('Run does not belong to the active organization')
+    if run.status == ProductionRunStatus.CANCELLED:
+        raise ValueError('RUN_CANCELLED: Create a new run instead of reviving cancelled work')
     storage = storage or get_artifact_storage()
-    plan_type = getattr(run.editor_plan, "plan_type", None)
-    if isinstance(plan_type, str):
-        plan_type_val = plan_type.upper()
-    elif hasattr(plan_type, "value"):
-        plan_type_val = str(plan_type.value).upper()
-    else:
-        plan_type_val = str(plan_type).upper() if plan_type is not None else ""
 
-    valid_final_types = {"FINAL", "FINAL_EDITOR_PLAN", "FINAL_PLAN", "COMPLETED"}
-    if run.editor_plan is None or plan_type_val not in valid_final_types:
-        logger.error(
-            "REMOTE_RENDER_INPUT_NOT_PORTABLE: editor_plan is %s, plan_type=%r",
-            "missing" if run.editor_plan is None else "present",
-            plan_type,
-        )
-        raise ValueError("REMOTE_RENDER_INPUT_NOT_PORTABLE")
-    spec = spec or render_handoff.build_spec(run.editor_plan, run.id, strict_inputs=True)
-    manifest = build_portable_manifest(spec, uuid.uuid4(), storage)
-    portable = manifest.persisted()
-    digest_data = {k: v for k, v in portable.items() if k != "job_id"}
-    input_hash = hashlib.sha256(json.dumps(digest_data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    run.status = ProductionRunStatus.WAITING_FOR_RENDER_WORKER
-    run.current_stage = "remote_render"
-    run.provider_execution["render"] = "REMOTE_PERSONAL_WORKER"
-    snapshot = run.model_dump(mode="json")
     def persist(db):
-        return get_render_job_repository(db).create_job(
-            job_id=manifest.job_id, run_id=run.id, spec={"manifest": portable, "run_snapshot": snapshot},
-            input_hash=input_hash, idempotency_key=f"remote:{run.id}:{input_hash[:32]}" + (f":review{run.review_revision}" if run.review_revision else ''),
+        guard_review_transaction(db, run.id)
+        if authorize_dispatch is not None:
+            authorize_dispatch(db, run)
+        latest = db.scalar(select(RenderJob).where(RenderJob.run_id == run.id)
+            .order_by(RenderJob.created_at.desc(), RenderJob.id.desc()).limit(1)
+            .with_for_update().execution_options(populate_existing=True))
+        candidate = run.model_copy(deep=True)
+        if latest:
+            saved = ProductionRun.model_validate(latest.render_spec_json['run_snapshot'])
+            if not owns(saved.organization_id) or saved.organization_id != run.organization_id:
+                raise PermissionError('Run does not belong to the active organization')
+            if saved.status == ProductionRunStatus.CANCELLED:
+                raise ValueError('RUN_CANCELLED: Create a new run instead of reviving cancelled work')
+            if saved.review_revision != run.review_revision or saved.editor_plan != run.editor_plan:
+                raise ValueError('STALE_RENDER_INPUT: Reload the current timeline before rendering')
+            input_revision = latest.render_spec_json.get('input_review_revision')
+            if input_revision is None:  # Compatibility with the existing key contract.
+                input_revision = int(latest.idempotency_key.rsplit(':review', 1)[1]) if ':review' in latest.idempotency_key else 0
+            if latest.status in (*ACTIVE, *CLAIMABLE, 'COMPLETED') and input_revision == saved.review_revision:
+                # Repeating the same command returns the original receipt. Never
+                # clear the accepted artifact/approval or claim a fresh queue job.
+                current = load_remote_run(run.id, db)
+                db.commit()
+                return latest, current, False
+            if latest.status in (*ACTIVE, *CLAIMABLE):
+                raise ValueError('REMOTE_RENDER_BUSY: An active render must finish or be cancelled first')
+            if latest.status == 'FAILED':
+                if not retry_failed:
+                    raise ValueError('REMOTE_RENDER_RETRY_REQUIRED: Explicit operator retry required')
+                candidate.review_revision += 1
+        elif authorize_dispatch is None:
+            local = run_repository.get(run.id)
+            if current_scope() and local is None:
+                raise ValueError('RUN_NOT_FOUND: Handoff requires an owned production run')
+            if local and (local.status == ProductionRunStatus.CANCELLED or local.review_revision != run.review_revision
+                          or local.editor_plan != run.editor_plan):
+                raise ValueError('STALE_RENDER_INPUT: Run changed before handoff')
+
+        plan_type = str(getattr(candidate.editor_plan, 'plan_type', '')).upper()
+        if candidate.editor_plan is None or plan_type not in {'FINAL', 'FINAL_EDITOR_PLAN', 'FINAL_PLAN', 'COMPLETED'}:
+            raise ValueError('REMOTE_RENDER_INPUT_NOT_PORTABLE')
+        candidate_spec = spec or render_handoff.build_spec(candidate.editor_plan, candidate.id, strict_inputs=True)
+        visual_receipts = {}
+        manifest = build_portable_manifest(candidate_spec, uuid.uuid4(), storage, visual_receipts=visual_receipts)
+        portable = manifest.persisted()
+        digest_data = {k: v for k, v in portable.items() if k != 'job_id'}
+        input_hash = hashlib.sha256(json.dumps(digest_data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        candidate.status = ProductionRunStatus.WAITING_FOR_RENDER_WORKER
+        candidate.current_stage = 'remote_render'
+        candidate.provider_execution['render'] = 'REMOTE_PERSONAL_WORKER'
+        candidate.render_artifact = candidate.output_video_url = candidate.quality_report = candidate.human_review = None
+        candidate.quality_score = None
+        candidate.blocker_count = 0
+        from production.orchestrator import STAGE_PROGRESS_MAP
+        candidate.progress_pct = STAGE_PROGRESS_MAP['render_handoff']
+        candidate.publication_status = PublicationStatus.NOT_APPROVED
+        candidate.error_message = None
+        candidate.updated_at = datetime.now(timezone.utc)
+        if authorize_dispatch is not None:
+            authorize_dispatch(db, run)
+        job = get_render_job_repository(db).create_job(
+            job_id=manifest.job_id, run_id=candidate.id,
+            spec={'manifest': portable, 'run_snapshot': candidate.model_dump(mode='json'),
+                  'input_review_revision': candidate.review_revision, 'visual_rights_receipts': visual_receipts},
+            input_hash=input_hash,
+            idempotency_key=f'remote:{candidate.id}:{input_hash[:32]}' + (f':review{candidate.review_revision}' if candidate.review_revision else ''),
         )
+        return job, candidate, True
+
     if session is None:
         with Session(get_engine(), expire_on_commit=False) as db:
-            job = persist(db)
+            job, saved, created = persist(db)
     else:
-        job = persist(session)
-    run_repository.update(run)
+        job, saved, created = persist(session)
+    _adopt_render_state(run, saved)
+    if created and authorize_dispatch is None:
+        _cache_remote_run(saved)
     return job
 
 
-def load_remote_run(run_id: str, session=None) -> ProductionRun | None:
+def load_remote_run(run_id: str, session=None, *, include_pending_narration: bool = False) -> ProductionRun | None:
     from app.infrastructure.database import get_engine
     from app.infrastructure.models import RenderJob
     def load(db):
-        job = db.scalar(select(RenderJob).where(RenderJob.run_id == run_id).order_by(RenderJob.created_at.desc()).limit(1))
+        job = db.scalar(select(RenderJob).where(RenderJob.run_id == run_id)
+            .order_by(RenderJob.created_at.desc(), RenderJob.id.desc()).limit(1))
         if job is None or "run_snapshot" not in job.render_spec_json:
             return None
         run = ProductionRun.model_validate(job.render_spec_json["run_snapshot"])
+        from production.tenant_scope import owns
+        if not owns(run.organization_id):
+            return None
         states = {"WAITING_FOR_WORKER": "WAITING_FOR_RENDER_WORKER", "QUEUED": "WAITING_FOR_RENDER_WORKER",
                   "RETRYING": "WAITING_FOR_RENDER_WORKER", "CLAIMED": "DOWNLOADING_RENDER_ASSETS",
                   "DOWNLOADING": "DOWNLOADING_RENDER_ASSETS", "RENDERING": "RENDERING", "UPLOADING": "UPLOADING_RENDER",
@@ -149,6 +233,11 @@ def load_remote_run(run_id: str, session=None) -> ProductionRun | None:
             run.status = ProductionRunStatus(states[job.status])
         if job.status == "FAILED":
             run.error_message = job.error_code
+        narration = job.render_spec_json.get("narration_review_work", {})
+        if (include_pending_narration and job.status == "COMPLETED" and run.status != ProductionRunStatus.CANCELLED
+                and narration.get("state") in {"pending", "running"}
+                and narration_matches_render(narration, run)):
+            run.quality_report.details["narration_alignment"] = {"status": "PENDING"}
         return run
     if session is not None:
         return load(session)
@@ -156,44 +245,95 @@ def load_remote_run(run_id: str, session=None) -> ProductionRun | None:
         return load(db)
 
 
-def cancel_remote_render(run_id: str) -> None:
+def cancel_remote_render(run_id: str) -> ProductionRun | None:
     from app.infrastructure.database import get_engine
     from app.infrastructure.models import RenderJob
+    from app.infrastructure.render_job_repository import ACTIVE, CLAIMABLE
+    from production.review_actions import guard_review_transaction
+    from production.tenant_scope import owns
+    from production.contracts import PublicationStatus
     with Session(get_engine()) as session:
-        jobs = session.scalars(select(RenderJob).where(RenderJob.run_id == run_id,
-            RenderJob.status.notin_(["COMPLETED", "FAILED"])).with_for_update()).all()
-        for job in jobs:
-            data = dict(job.render_spec_json)
-            snapshot = dict(data["run_snapshot"])
-            snapshot["status"] = "CANCELLED"
-            data["run_snapshot"] = snapshot
-            job.render_spec_json = data
-            job.status = "FAILED"
-            job.retryable = False
-            job.error_code = "RUN_CANCELLED"
-            job.failed_at = datetime.now(timezone.utc)
-            job.lease_expires_at = None
+        guard_review_transaction(session, run_id)
+        jobs = session.scalars(select(RenderJob).where(RenderJob.run_id == run_id)
+            .order_by(RenderJob.created_at.desc(), RenderJob.id.desc()).with_for_update()
+            .execution_options(populate_existing=True)).all()
+        if not jobs:
+            return None
+        snapshots = [ProductionRun.model_validate(job.render_spec_json['run_snapshot']) for job in jobs]
+        if any(not owns(snapshot.organization_id) for snapshot in snapshots):
+            raise PermissionError('Run does not belong to the active organization')
+        run = snapshots[0]
+        if run.status != ProductionRunStatus.CANCELLED:
+            run.review_revision += 1
+        run.status = ProductionRunStatus.CANCELLED
+        run.publication_status = PublicationStatus.NOT_APPROVED
+        run.human_review = None
+        run.error_message = 'Production run cancelled by user'
+        run.updated_at = datetime.now(timezone.utc)
+        from app.infrastructure.production_export_repository import synchronize_production_review
+        synchronize_production_review(session, run, jobs[0].id, revoking=True)
+        for index, job in enumerate(jobs):
+            if index == 0:
+                job.render_spec_json = {**job.render_spec_json, 'run_snapshot': run.model_dump(mode='json')}
+            if job.status in (*ACTIVE, *CLAIMABLE):
+                data = dict(job.render_spec_json)
+                data['run_snapshot'] = {**data['run_snapshot'], 'status': 'CANCELLED',
+                                        'human_review': None, 'publication_status': 'NOT_APPROVED'}
+                job.render_spec_json = data
+                job.status = 'FAILED'
+                job.retryable = False
+                job.error_code = 'RUN_CANCELLED'
+                job.failed_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
         session.commit()
+    _cache_remote_run(run)
+    return run
 
 
-def complete_remote_render(session, job, payload, storage):
-    """Caller holds attempt-fenced row lock. QC and snapshot commit exactly once.
+def try_acquire_remote_narration_slot(session: Session) -> bool:
+    """Serialize ASR lease claims in the shared Control Plane database."""
+    return bool(session.scalar(select(func.pg_try_advisory_xact_lock(
+        func.hashtextextended("visionflow:render-narration:v1", 0),
+    ))))
 
-    Failed transactions are replayable; QC has no upstream/render side effects.
-    Never trust worker probe values or object metadata instead of actual bytes.
-    """
-    from production.canonical_renderer import CanonicalFFmpegRenderer
-    from production.quality_orchestrator import quality_orchestrator
+
+def narration_matches_render(work: dict, run: ProductionRun) -> bool:
+    return bool(run.render_artifact and run.quality_report
+                and work.get("revision") == run.review_revision
+                and work.get("checksum") == run.render_artifact.checksum_sha256
+                and work.get("report_id") == run.quality_report.report_id)
+
+
+def try_acquire_render_completion_slot(session, job_id):
+    """Serialize completion for one job without locking its row during QC."""
+    return bool(session.scalar(select(func.pg_try_advisory_xact_lock(
+        func.hashtextextended(f"visionflow:render-completion:{job_id}", 0),
+    ))))
+
+
+def _completion_context(job, payload):
     data = dict(job.render_spec_json)
     if job.status == "COMPLETED":
         old = data.get("completion", {})
         if old.get("checksum_sha256") != payload.checksum_sha256 or old.get("storage_ref") != payload.storage_ref:
             raise ValueError("OUTPUT_COMPLETION_CONFLICT")
-        session.commit()
-        return old
+        return data, old
     upload = data.get("authorized_upload", {})
     if any(upload.get(key) != getattr(payload, key) for key in ("storage_ref", "checksum_sha256", "file_size_bytes")) or upload.get("attempt") != job.attempt:
         raise ValueError("OUTPUT_NOT_AUTHORIZED")
+    return data, None
+
+
+def complete_remote_render(session, job, lock_job, payload, storage):
+    """Verify actual bytes without a row lock, then recheck the lease at commit."""
+    from production.canonical_renderer import CanonicalFFmpegRenderer
+    from production.quality_orchestrator import quality_orchestrator
+
+    job_id = job.id
+    data, replay = _completion_context(job, payload)
+    if replay is not None:
+        session.commit()
+        return replay
     if not storage.object_exists(payload.storage_ref):
         raise ValueError("OUTPUT_NOT_FOUND")
     metadata = storage.metadata(payload.storage_ref)
@@ -224,12 +364,18 @@ def complete_remote_render(session, job, payload, storage):
         )
         run.render_artifact = artifact
         run.output_video_url = artifact.output_path_ref
-        quality_orchestrator.run_post_render_qc(run, artifact, allow_auto_render=False)
+        from contextlib import nullcontext
+        from production.tenant_scope import production_scope
+        with production_scope(run.organization_id) if run.organization_id else nullcontext():
+            quality_orchestrator.run_post_render_qc(
+                run, artifact, allow_auto_render=False,
+                defer_narration_review=True,
+            )
         if run.status == ProductionRunStatus.READY:
             run.status = ProductionRunStatus.HUMAN_REVIEW_PENDING
         # Worker presigned PUTs remain valid until expiry. Promote verified bytes
         # to a backend-only key so late/stale PUTs cannot alter an accepted video.
-        accepted_ref = f"visionflow/production/outputs/{job.id}/{payload.checksum_sha256}.mp4"
+        accepted_ref = f"visionflow/production/outputs/{job_id}/{payload.checksum_sha256}.mp4"
         storage.put_file(accepted_ref, path, "video/mp4")
         artifact.storage_ref = accepted_ref
         artifact.internal_file_path = None
@@ -237,21 +383,55 @@ def complete_remote_render(session, job, payload, storage):
     run.progress_pct = 100
     from production.contracts import StageStatus
     for stage in run.stages:
+        if stage.stage_name == 'render_handoff':
+            from production.pipeline_stages import STAGE_VERSION
+            from production.orchestrator import orchestrator
+            stage.status = StageStatus.COMPLETED
+            stage.execution_mode = 'REAL'
+            stage.output_version = STAGE_VERSION
+            stage.output_json = {'remote_job_id': str(job_id), 'state': 'HANDOFF_ACCEPTED',
+                                 'accepted_artifact_sha256': payload.checksum_sha256}
+            stage.output_hash = orchestrator.compute_input_hash(stage.output_json)
         if stage.stage_name == "final_qc":
+            from production.pipeline_stages import STAGE_VERSION
+            from production.orchestrator import orchestrator
             stage.status = StageStatus.COMPLETED
             stage.execution_mode = "REAL"
             stage.output_json = run.quality_report.model_dump(mode="json")
+            stage.output_version = STAGE_VERSION
+            stage.input_hash = orchestrator.compute_input_hash(orchestrator._stage_input(run, 'final_qc'))
+            stage.output_hash = orchestrator.compute_input_hash(stage.output_json)
+            stage.result_status = run.status
     run.updated_at = datetime.now(timezone.utc)
-    completion = {"job_id": str(job.id), "status": "COMPLETED", "run_status": run.status.value,
+    job = lock_job()
+    current, replay = _completion_context(job, payload)
+    if replay is not None:
+        session.commit()
+        return replay
+    if current != data:
+        raise ValueError("OUTPUT_COMPLETION_CONFLICT")
+    completion = {"job_id": str(job_id), "status": "COMPLETED", "run_status": run.status.value,
                   "storage_ref": payload.storage_ref, "checksum_sha256": payload.checksum_sha256,
                   "qc_report_id": run.quality_report.report_id}
     data["completion"] = completion
     data["run_snapshot"] = run.model_dump(mode="json")
+    if os.getenv("VISIONFLOW_LOCAL_NARRATION_MODEL") and run.quality_report.details.get("render_observations"):
+        data["narration_review_work"] = {
+            "state": "pending", "revision": run.review_revision,
+            "checksum": artifact.checksum_sha256, "report_id": run.quality_report.report_id,
+        }
     job.render_spec_json = data
     job.output_artifact_ref = accepted_ref
     job.status = "COMPLETED"
     job.completed_at = datetime.now(timezone.utc)
     job.lease_expires_at = None
+    from app.infrastructure.production_export_repository import record_verified_production_export
+    from production.render_rights import evaluated_render_inputs
+
+    inputs = None
+    if data.get("visual_rights_receipts"):
+        inputs = evaluated_render_inputs(run, manifest, data["visual_rights_receipts"])
+    record_verified_production_export(session, run, job.id, input_rights=inputs)
     session.commit()
     # Compatibility cache is secondary; PostgreSQL is authoritative on restart.
     from production.repositories.run_repository import run_repository

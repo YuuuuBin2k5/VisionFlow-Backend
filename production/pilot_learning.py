@@ -5,6 +5,7 @@ and channel profile recommendations without any AI auto-filling or unauthorized 
 """
 
 from __future__ import annotations
+import math
 
 import json
 import logging
@@ -278,6 +279,19 @@ class PilotLearningService:
     # -----------------------------------------------------------------------
     # 4. Channel Profile Learning & Recommendations
     # -----------------------------------------------------------------------
+    def _recommendation_root(self):
+        from production.tenant_scope import current_scope
+        scope = current_scope()
+        root = self.recommendations_dir / scope.organization_id if scope else self.recommendations_dir
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _recommendation_file(self, recommendation_id):
+        import re
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', recommendation_id):
+            raise ValueError('Invalid recommendation ID')
+        return self._recommendation_root() / f'{recommendation_id}.json'
+
     def generate_channel_recommendations(self, channel_id: str) -> List[ChannelProfileRecommendation]:
         """
         Analyzes pilot runs for a given channel and produces profile adjustments
@@ -374,7 +388,7 @@ class PilotLearningService:
 
         # Persist pending recommendations
         for rec in recommendations:
-            file_path = self.recommendations_dir / f"{rec.recommendation_id}.json"
+            file_path = self._recommendation_root() / f"{rec.recommendation_id}.json"
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(rec.model_dump_json(indent=2))
 
@@ -383,7 +397,7 @@ class PilotLearningService:
     def get_pending_recommendations(self, channel_id: Optional[str] = None) -> List[ChannelProfileRecommendation]:
         """Loads recommendations with PENDING status from storage."""
         recs = []
-        for p in self.recommendations_dir.glob("*.json"):
+        for p in self._recommendation_root().glob("*.json"):
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     item = ChannelProfileRecommendation.model_validate(json.load(f))
@@ -404,7 +418,7 @@ class PilotLearningService:
         """
         Explicitly applies an operator-approved recommendation to the channel profile.
         """
-        rec_file = self.recommendations_dir / f"{recommendation_id}.json"
+        rec_file = self._recommendation_file(recommendation_id)
         if not rec_file.exists():
             raise ValueError(f"Recommendation {recommendation_id} not found")
 
@@ -416,6 +430,8 @@ class PilotLearningService:
         if not operator_id or operator_id == "operator":
             raise ValueError("A real operator identifier is required to approve a ChannelProfile recommendation")
 
+        if rec.channel_id != channel_id:
+            raise ValueError("Recommendation belongs to another channel")
         profile = channel_profile_registry.get_profile(channel_id)
         if not hasattr(profile, rec.parameter):
             logger.warning("ChannelProfile does not have attribute %s", rec.parameter)
@@ -440,7 +456,7 @@ class PilotLearningService:
         operator_id: str = "operator",
     ) -> bool:
         """Rejects a recommendation."""
-        rec_file = self.recommendations_dir / f"{recommendation_id}.json"
+        rec_file = self._recommendation_file(recommendation_id)
         if not rec_file.exists():
             raise ValueError(f"Recommendation {recommendation_id} not found")
 
@@ -477,10 +493,9 @@ class PilotLearningService:
         all_runs = run_repository.list_all(limit=200)
 
         # Filter strictly by PILOT environment
-        if run_ids:
-            target_runs = [r for r in all_runs if r.id in run_ids]
-        else:
-            target_runs = [r for r in all_runs if r.run_environment == RunEnvironment.PILOT]
+        target_runs = [r for r in all_runs if r.run_environment == RunEnvironment.PILOT]
+        if run_ids is not None:
+            target_runs = [r for r in target_runs if r.id in run_ids]
 
         if channel_id:
             target_runs = [
@@ -507,20 +522,27 @@ class PilotLearningService:
         auto_fixed_runs = sum(1 for r in target_runs if len(r.auto_fix_history) > 0)
 
         # Cost accounting
-        total_cost_usd = sum((r.cost_telemetry.total_cost_usd if r.cost_telemetry else 0.0) for r in target_runs)
-        total_render_compute_sec = sum(
-            (r.cost_telemetry.render_compute_seconds if r.cost_telemetry else 0.0) for r in target_runs
-        )
-        total_llm_cost = sum((r.cost_telemetry.llm_cost_usd if r.cost_telemetry else 0.0) for r in target_runs)
-        total_tts_cost = sum((r.cost_telemetry.tts_cost_usd if r.cost_telemetry else 0.0) for r in target_runs)
-        total_stock_cost = sum((r.cost_telemetry.stock_api_cost_usd if r.cost_telemetry else 0.0) for r in target_runs)
-        total_duration_sec = sum(
-            (r.render_artifact.duration_seconds if r.render_artifact else 45.0) for r in target_runs
-        )
-        total_output_minutes = max(0.1, total_duration_sec / 60.0)
-
-        cost_per_video = round(total_cost_usd / total_runs, 4)
-        cost_per_output_minute = round(total_cost_usd / total_output_minutes, 4)
+        def recorded_total(field):
+            values = []
+            for run in target_runs:
+                telemetry = run.cost_telemetry
+                valid_basis = telemetry and (field == 'render_compute_seconds' or telemetry.accounting_basis != 'UNMEASURED')
+                if field == 'total_cost_usd':
+                    valid_basis = telemetry and telemetry.accounting_basis in {'COMPLETE_RECORDED_ESTIMATE', 'OPERATOR_REPORTED', 'BILLED_RECONCILED'}
+                values.append(getattr(telemetry, field) if valid_basis else None)
+            return sum(values) if values and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0 for v in values) else None
+        total_cost_usd = recorded_total('total_cost_usd')
+        total_render_compute_sec = recorded_total('render_compute_seconds')
+        total_llm_cost = recorded_total('llm_cost_usd')
+        total_tts_cost = recorded_total('tts_cost_usd')
+        total_stock_cost = recorded_total('stock_api_cost_usd')
+        durations = [r.render_artifact.duration_seconds for r in target_runs if r.render_artifact and math.isfinite(r.render_artifact.duration_seconds) and r.render_artifact.duration_seconds > 0]
+        total_output_minutes = sum(durations) / 60.0 if durations else None
+        cost_per_video = round(total_cost_usd / total_runs, 4) if total_cost_usd is not None else None
+        cost_per_output_minute = (round(total_cost_usd / total_output_minutes, 4)
+                                 if total_cost_usd is not None and total_output_minutes else None)
+        def rounded(value, digits=4):
+            return round(value, digits) if value is not None else None
 
         # Provider fallback count
         provider_fallbacks = sum(
@@ -665,15 +687,17 @@ class PilotLearningService:
                 "approval_rate_pct": round(approval_rate, 1),
             },
             "cost_accounting": {
-                "total_cost_usd": round(total_cost_usd, 4),
+                "basis": "RECORDED_ESTIMATE" if total_cost_usd is not None else "INCOMPLETE",
+                "actual_billed_usd": None,
+                "total_cost_usd": rounded(total_cost_usd),
                 "cost_per_video_usd": cost_per_video,
                 "cost_per_output_minute_usd": cost_per_output_minute,
-                "total_output_minutes": round(total_output_minutes, 2),
-                "total_render_compute_seconds": round(total_render_compute_sec, 2),
+                "total_output_minutes": rounded(total_output_minutes, 2),
+                "total_render_compute_seconds": rounded(total_render_compute_sec, 2),
                 "breakdown": {
-                    "llm_usd": round(total_llm_cost, 4),
-                    "tts_usd": round(total_tts_cost, 4),
-                    "stock_api_usd": round(total_stock_cost, 4),
+                    "llm_usd": rounded(total_llm_cost),
+                    "tts_usd": rounded(total_tts_cost),
+                    "stock_api_usd": rounded(total_stock_cost),
                 },
                 "provider_fallbacks_logged": provider_fallbacks,
             },

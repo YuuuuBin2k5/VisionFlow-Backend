@@ -7,7 +7,8 @@ from worker.services.llm_service import LLMService
 class ModelRouter:
     """
     Thin multi-model boundary for new pipelines.
-    V1 delegates to LLMService, which already handles Gemini/Groq/OpenRouter fallback.
+    Delegates to the scoped, budgeted text boundary through LLMService.
+    Legacy unbound jobs cannot rotate keys or fall back to another provider.
     """
 
     def __init__(self):
@@ -18,9 +19,9 @@ class ModelRouter:
         cleaned = self.llm._clean_json_string(raw)
         try:
             return json.loads(cleaned)
-        except Exception as exc:
-            print(f"[ModelRouter Warning] JSON parse failed: {exc}. Using fallback payload.")
-            return fallback_func()
+        except (ValueError, TypeError):
+            from worker.services.guarded_text_provider import WorkerProviderGateError
+            raise WorkerProviderGateError('WORKER_PROVIDER_RESPONSE_INVALID') from None
 
     @staticmethod
     def _script_quality_issues(script: str, language: str) -> list[str]:

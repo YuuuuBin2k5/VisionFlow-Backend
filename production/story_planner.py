@@ -138,17 +138,18 @@ class StoryPlannerProvider(ABC):
         pass
 
 
-from production.credential_resolver import get_gemini_api_key
+from production.credential_resolver import get_gemini_api_key, ScopedProviderCredential
 
 
-class GeminiStoryPlannerProvider(StoryPlannerProvider):
+class GeminiStoryPlannerProvider(ScopedProviderCredential, StoryPlannerProvider):
     """
     Cloud story planning provider using Google Gemini GenAI SDK.
     Emits strictly validated StoryPlan schemas without writing full script lines.
     """
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.5-flash"):
-        self.api_key = api_key or get_gemini_api_key()
-        self.model_name = model_name
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
+        self.api_key = api_key
+        from production.provider_routing import gemini_model
+        self.model_name = model_name or gemini_model('story')
 
     def plan_story(
         self,
@@ -158,11 +159,12 @@ class GeminiStoryPlannerProvider(StoryPlannerProvider):
         format_type: str = "short",
         archetype: Optional[StoryArchetype] = None,
     ) -> StoryPlan:
-        if not self.api_key:
+        key = self.api_key
+        if not key:
             raise ValueError("GEMINI_API_KEY not configured")
 
-        from google import genai
-        client = genai.Client(api_key=self.api_key)
+        from production.provider_routing import create_gemini_client, gemini_generation_config
+        client = create_gemini_client(key)
 
         chosen_archetype = archetype or infer_archetype(fact_pack.topic)
         ratios = ARCHETYPE_BEAT_RATIOS.get(chosen_archetype, ARCHETYPE_BEAT_RATIOS[StoryArchetype.PROCESS_EXPLAINER])
@@ -221,6 +223,7 @@ RULES:
             resp = client.models.generate_content(
                 model=self.model_name,
                 contents=prompt,
+                config=gemini_generation_config('story', self.model_name),
             )
             raw_text = resp.text.strip()
             if raw_text.startswith("```"):
@@ -229,7 +232,9 @@ RULES:
             data = json.loads(raw_text)
             return StoryPlan.model_validate(data)
         except Exception as e:
-            raise ValueError(f"Gemini story planning failed: {e}") from e
+            raise ValueError("Gemini story planning failed") from e
+        finally:
+            client.close()
 
 
 class LocalStoryPlannerProvider(StoryPlannerProvider):
@@ -369,13 +374,7 @@ class LocalStoryPlannerProvider(StoryPlannerProvider):
 
 class StoryPlanner:
     def __init__(self, provider: Optional[StoryPlannerProvider] = None):
-        if provider is not None:
-            self.provider = provider
-        elif get_gemini_api_key():
-            self.provider = GeminiStoryPlannerProvider()
-        else:
-            self.provider = LocalStoryPlannerProvider()
-
+        self.provider = provider  # Explicit dependency injection remains supported.
         self.local_fallback = LocalStoryPlannerProvider()
 
     def generate_story_plan(
@@ -386,23 +385,9 @@ class StoryPlanner:
         format_type: str = "short",
         archetype: Optional[StoryArchetype] = None,
     ) -> StoryPlan:
-        try:
-            return self.provider.plan_story(
-                fact_pack=fact_pack,
-                target_duration_sec=target_duration_sec,
-                tone=tone,
-                format_type=format_type,
-                archetype=archetype,
-            )
-        except Exception as e:
-            logger.warning(f"Primary story planner provider failed ({e}). Using local fallback.")
-            return self.local_fallback.plan_story(
-                fact_pack=fact_pack,
-                target_duration_sec=target_duration_sec,
-                tone=tone,
-                format_type=format_type,
-                archetype=archetype,
-            )
+        from production.provider_routing import invoke_gemini
+        return invoke_gemini('story', self.provider, GeminiStoryPlannerProvider, self.local_fallback,
+                             'plan_story', fact_pack=fact_pack, target_duration_sec=target_duration_sec, tone=tone, format_type=format_type, archetype=archetype)
 
 
 story_planner = StoryPlanner()

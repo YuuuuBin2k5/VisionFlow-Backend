@@ -86,6 +86,8 @@ class VisionFlowEventConsumer:
         # stream vì sẽ gây double-processing (mỗi workflow chạy 2 lần).
         intake_raw = payload.get("intake") or {}
         input_payload_raw = intake_raw.get("input_payload") or {}
+        if input_payload_raw.get("production_intake") is True:
+            return
         prompt_manifest_raw = intake_raw.get("prompt_manifest") or {}
         render_mode_raw = (
             input_payload_raw.get("render_mode")

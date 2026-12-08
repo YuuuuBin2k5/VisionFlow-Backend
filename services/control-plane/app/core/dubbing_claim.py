@@ -29,6 +29,7 @@ def claim_next_dubbing_workflow(session: Session, *, worker_id: str, lease_secon
     rows = session.scalars(
         select(WorkflowRun)
         .where(
+            ~func.coalesce(WorkflowRun.input_payload.contains({"production_intake": True}), False),
             func.coalesce(WorkflowRun.prompt_manifest['render_mode'].astext,
                           WorkflowRun.input_payload['render_mode'].astext) == 'TRANSLATE_DUB',
             or_(WorkflowRun.state == 'QUEUED', and_(

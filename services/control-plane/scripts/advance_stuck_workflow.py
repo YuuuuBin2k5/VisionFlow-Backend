@@ -112,6 +112,9 @@ class ControlPlaneClient:
 # ---------------------------------------------------------------------------
 
 def advance_one(run: WorkflowRun, project: VideoProject, client: ControlPlaneClient, dry_run: bool) -> bool:
+    if (run.input_payload or {}).get("production_intake") is True:
+        print(f"  SKIP {run.id}: Production workflow uses its own dispatcher")
+        return False
     print(f"  Workflow: {run.id} | Title: {project.title}")
 
     print(f"  Fetching creative document...")

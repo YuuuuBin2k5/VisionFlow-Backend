@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 import uuid
@@ -10,27 +12,32 @@ logger = logging.getLogger("visionflow.automation_batches")
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.application.authorize_organization import AuthorizeOrganization
+from app.application.production_intake import durable_production_enabled, stage_production_run
 from app.core.oidc import VerifiedIdentity
 from app.domain.authorization import Permission
 from app.infrastructure.database import get_session
 from app.infrastructure.membership_repository import SqlAlchemyOrganizationMembershipRepository
 from app.infrastructure.models import AutomationBatch, AutomationJob, PublisherConnection, VideoProject, WorkflowRun
+from app.infrastructure.production_workflow_repository import SqlAlchemyProductionWorkflowRepository
 from app.routers.auth import require_identity
 from production.contracts import ProductionRunStatus, ReviewSource
 from production.human_review import HumanReviewError, human_review_service
 from production.input_normalizer import InputNormalizer
 from production.orchestrator import orchestrator
 from production.repositories.run_repository import run_repository
+from production.tenant_scope import production_scope
 from production.thumbnail_generator import ThumbnailGenerator
 
 
 router = APIRouter(tags=["automation_batches"])
 
 TERMINAL_STATES = {"COMPLETED", "FAILED", "CANCELLED"}
+LEGACY_BATCH_RECOVERY_REQUIRED = "LEGACY_BATCH_RECOVERY_REQUIRED"
 FAILED_RUN_STATES = {
     ProductionRunStatus.FAILED,
     ProductionRunStatus.CANCELLED,
@@ -42,6 +49,24 @@ FAILED_RUN_STATES = {
 
 
 async def _launch_job(session: Session, batch: AutomationBatch, job: AutomationJob) -> None:
+    durable = durable_production_enabled()
+    if durable:
+        batch = session.scalar(select(AutomationBatch).where(AutomationBatch.id == batch.id)
+                               .with_for_update().execution_options(populate_existing=True))
+        job = session.scalar(select(AutomationJob).where(
+            AutomationJob.id == job.id, AutomationJob.batch_id == batch.id,
+        ).with_for_update().execution_options(populate_existing=True))
+        if batch.state == "CANCELLED" or job.production_run_id:
+            session.rollback()
+            return
+    run = _stage_batch_job(session, batch, job, durable=durable)
+    session.commit()
+    if not durable:
+        with production_scope(str(batch.organization_id), batch.requested_by_subject):
+            await orchestrator.start_run(run.id)
+
+
+def _stage_batch_job(session: Session, batch: AutomationBatch, job: AutomationJob, *, durable: bool):
     settings = batch.settings if isinstance(batch.settings, dict) else {}
     normalized = InputNormalizer.normalize(
         raw_instruction=None,
@@ -55,21 +80,24 @@ async def _launch_job(session: Session, batch: AutomationBatch, job: AutomationJ
             "voice": job.source_payload.get("voice") or job.source_payload.get("voice_code"),
             "voice_code": job.source_payload.get("voice_code") or job.source_payload.get("voice"),
             "automation_batch_id": str(batch.id),
+            "require_remote_render": settings.get("execution_mode") == "LOCAL_PRODUCTION",
         },
         input_mode="JSON",
         raw_script=None,
         structured_payload=job.source_payload,
         run_environment=str(settings.get("run_environment") or "PRODUCTION"),
     )
-    run = orchestrator.create_run(normalized)
-    job.production_run_id = run.id
-    job.state = "PROCESSING"
-    job.attempt += 1
-    job.error_code = None
-    job.error_message = None
-    session.commit()
-    # Chạy run ngầm, không khóa session cơ sở dữ liệu
-    asyncio.create_task(orchestrator.start_run(run.id))
+    with production_scope(str(batch.organization_id), batch.requested_by_subject):
+        run = (
+            stage_production_run(session, normalized, f"batch-job:{job.id}")
+            if durable else orchestrator.create_run(normalized)
+        )
+        job.production_run_id = run.id
+        job.state = "PROCESSING"
+        job.attempt += 1
+        job.error_code = None
+        job.error_message = None
+        return run
 
 
 async def resume_pending_automation_jobs() -> None:
@@ -82,15 +110,27 @@ async def resume_pending_automation_jobs() -> None:
             select(AutomationJob).where(AutomationJob.state.in_(("QUEUED", "PROCESSING")))
         ))
         for job in jobs:
-            # Nếu job đã có production_run_id (WorkflowRun của Studio hoặc run cũ), KHÔNG chạy lại
-            if job.production_run_id:
-                continue
             batch = session.get(AutomationBatch, job.batch_id)
-            if batch is None or batch.state == "CANCELLED" or job.attempt >= job.max_attempts:
+            if batch is None or batch.state == "CANCELLED":
+                continue
+            if job.production_run_id:
+                try:
+                    uuid.UUID(job.production_run_id)
+                except ValueError:
+                    # JSON runs lack a cross-process claim. Keep their ID for reconciliation.
+                    job.error_code = LEGACY_BATCH_RECOVERY_REQUIRED
+                    job.error_message = (
+                        "Lượt cũ cần đối soát sau khi backend khởi động lại. "
+                        "Mở Auto Production để kiểm tra bản dựng hoặc checkpoint của lượt đã lưu."
+                    )
+                    session.commit()
+                continue
+            if job.attempt >= job.max_attempts:
                 continue
             try:
                 await _launch_job(session, batch, job)
             except Exception as exc:
+                session.rollback()
                 job.state = "FAILED"
                 job.error_code = type(exc).__name__[:96]
                 job.error_message = str(exc)[:4000]
@@ -108,24 +148,67 @@ def dispatch_ready_automation_publications_once(limit: int = 10) -> int:
     from app.routers.workflows import _process_publication_attempt_in_background
 
     dispatched: list[tuple[uuid.UUID, uuid.UUID, uuid.UUID, str | None]] = []
+    queued_count = 0
+    now = datetime.now(timezone.utc)
     with SqlSession(get_engine()) as session:
         rows = session.execute(
-            select(AutomationJob, AutomationBatch)
+            select(AutomationJob, AutomationBatch, WorkflowRun)
             .join(AutomationBatch, AutomationBatch.id == AutomationJob.batch_id)
-            .where(AutomationJob.auto_publish_policy == "AUTO_SCHEDULE")
+            .join(WorkflowRun, cast(WorkflowRun.id, String) == AutomationJob.production_run_id)
+            .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+            .where(
+                AutomationJob.auto_publish_policy == "AUTO_SCHEDULE",
+                AutomationJob.state != "CANCELLED",
+                AutomationBatch.state != "CANCELLED",
+                WorkflowRun.state == "APPROVED",
+                VideoProject.organization_id == AutomationBatch.organization_id,
+                or_(
+                    WorkflowRun.input_payload["production_intake"].astext.is_distinct_from("true"),
+                    (AutomationJob.schedule_platform == "YOUTUBE") & (AutomationJob.scheduled_publish_at <= now),
+                ),
+            )
             .order_by(AutomationJob.updated_at.asc())
             .limit(max(limit * 20, 100))
         ).all()
-        for job, batch in rows:
-            if len(dispatched) >= limit:
+        for job, batch, workflow in rows:
+            if len(dispatched) + queued_count >= limit:
                 break
-            try:
-                workflow_id = uuid.UUID(str(job.production_run_id))
-            except (TypeError, ValueError):
-                continue
-            workflow = session.get(WorkflowRun, workflow_id)
-            if workflow is None or workflow.state != "APPROVED":
-                continue
+            workflow_id = workflow.id
+            durable = (workflow.input_payload or {}).get("production_intake") is True
+            if durable:
+                if not durable_production_enabled():
+                    continue
+                batch = session.scalar(select(AutomationBatch).where(AutomationBatch.id == batch.id)
+                                       .with_for_update().execution_options(populate_existing=True))
+                if batch is None or batch.state == "CANCELLED":
+                    session.rollback()
+                    continue
+                job = session.scalar(select(AutomationJob).where(
+                    AutomationJob.id == job.id, AutomationJob.batch_id == batch.id,
+                ).with_for_update().execution_options(populate_existing=True))
+                if (job is None or job.state == "CANCELLED"
+                        or job.production_run_id != str(workflow_id)
+                        or job.auto_publish_policy != "AUTO_SCHEDULE" or job.schedule_platform != "YOUTUBE"
+                        or job.scheduled_publish_at is None or job.scheduled_publish_at > now):
+                    session.rollback()
+                    continue
+                workflow = session.scalar(
+                    select(WorkflowRun).join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+                    .where(WorkflowRun.id == workflow_id, VideoProject.organization_id == batch.organization_id)
+                    .with_for_update(of=WorkflowRun).execution_options(populate_existing=True)
+                )
+                if workflow is None or workflow.state != "APPROVED":
+                    session.rollback()
+                    continue
+                try:
+                    AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+                        batch.requested_by_subject, batch.organization_id, Permission.PUBLISH_EXECUTE,
+                    )
+                except PermissionError:
+                    job.error_code = "PUBLISH_PERMISSION_REQUIRED"
+                    job.error_message = "Automation batch owner no longer has publish permission."
+                    session.commit()
+                    continue
 
             settings = batch.settings if isinstance(batch.settings, dict) else {}
             raw_connection_id = settings.get("youtube_publisher_connection_id")
@@ -134,6 +217,8 @@ def dispatch_ready_automation_publications_once(limit: int = 10) -> int:
             except (TypeError, ValueError):
                 job.error_code = "YOUTUBE_CONNECTION_REQUIRED"
                 job.error_message = "Automation batch has no selected YouTube publisher connection."
+                if durable:
+                    session.commit()
                 continue
             connection = session.scalar(
                 select(PublisherConnection).where(
@@ -146,13 +231,15 @@ def dispatch_ready_automation_publications_once(limit: int = 10) -> int:
             if connection is None:
                 job.error_code = "YOUTUBE_CONNECTION_UNAVAILABLE"
                 job.error_message = "Selected YouTube publisher connection is unavailable."
+                if durable:
+                    session.commit()
                 continue
 
-            scheduled_at_iso = job.scheduled_publish_at.isoformat() if job.scheduled_publish_at else None
+            scheduled_at_iso = job.scheduled_publish_at.isoformat() if not durable and job.scheduled_publish_at else None
             organization_id = batch.organization_id
             selected_connection_id = connection.id
             try:
-                BeginManualPublish(AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session))).execute(
+                result = BeginManualPublish(AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session))).execute(
                     BeginManualPublishCommand(
                         organization_id=batch.organization_id,
                         workflow_run_id=workflow_id,
@@ -169,7 +256,15 @@ def dispatch_ready_automation_publications_once(limit: int = 10) -> int:
                 session.rollback()
                 logger.info("Automation publication claim skipped for %s: %s", workflow_id, exc)
                 continue
-            dispatched.append((workflow_id, organization_id, selected_connection_id, scheduled_at_iso))
+            if result.changed:
+                if durable:
+                    if job.error_code in {"PUBLISH_PERMISSION_REQUIRED", "YOUTUBE_CONNECTION_REQUIRED",
+                                          "YOUTUBE_CONNECTION_UNAVAILABLE"}:
+                        job.error_code = job.error_message = None
+                        session.commit()
+                    queued_count += 1  # The attempt outbox is the only upload dispatch in this lane.
+                else:
+                    dispatched.append((workflow_id, organization_id, selected_connection_id, scheduled_at_iso))
 
         session.commit()
 
@@ -180,7 +275,7 @@ def dispatch_ready_automation_publications_once(limit: int = 10) -> int:
             connection_id,
             scheduled_at_iso=scheduled_at_iso,
         )
-    return len(dispatched)
+    return len(dispatched) + queued_count
 
 
 async def run_automation_publication_dispatcher() -> None:
@@ -229,6 +324,7 @@ class CreateAutomationBatchRequest(BaseModel):
     schedule_start_at: str | None = Field(default=None)
     schedule_interval_minutes: int = Field(default=120, ge=15, le=1440)
     youtube_publisher_connection_id: uuid.UUID | None = None
+    execution_mode: Literal["LOCAL_PRODUCTION"] | None = None
 
     @model_validator(mode="after")
     def validate_auto_publish_platform(self) -> "CreateAutomationBatchRequest":
@@ -236,6 +332,14 @@ class CreateAutomationBatchRequest(BaseModel):
             raise ValueError("Automated publishing currently supports YouTube only")
         if self.auto_schedule and self.youtube_publisher_connection_id is None:
             raise ValueError("YouTube publisher connection is required for automated publishing")
+        if self.execution_mode == "LOCAL_PRODUCTION":
+            if self.approval_policy != "REVIEW_REQUIRED" or any(item.workflow_run_id for item in self.items):
+                raise ValueError("Local Production requires review and owns workflow creation")
+            if self.auto_schedule:
+                if not self.schedule_start_at or datetime.fromisoformat(
+                    self.schedule_start_at.replace("Z", "+00:00"),
+                ).utcoffset() is None:
+                    raise ValueError("Local Production requires a schedule with a timezone")
         return self
 
 
@@ -259,6 +363,7 @@ class AutomationJobResponse(BaseModel):
 
 class AutomationBatchResponse(BaseModel):
     id: uuid.UUID
+    execution_mode: Literal["LOCAL_PRODUCTION"] | None = None
     name: str
     state: str
     approval_policy: str
@@ -301,6 +406,14 @@ def _map_run_state(run_status: ProductionRunStatus) -> str:
     return "PROCESSING"
 
 
+def _durable_batch_snapshot(session: Session, batch: AutomationBatch, job: AutomationJob):
+    try:
+        workflow_id = uuid.UUID(str(job.production_run_id))
+    except ValueError:
+        return None
+    return SqlAlchemyProductionWorkflowRepository(session).get_snapshot(batch.organization_id, workflow_id)
+
+
 def _reconcile(session: Session, batch: AutomationBatch) -> list[tuple[AutomationJob, int, str | None, str]]:
     jobs = list(session.scalars(select(AutomationJob).where(AutomationJob.batch_id == batch.id).order_by(AutomationJob.position)))
     projections: list[tuple[AutomationJob, int, str | None, str]] = []
@@ -313,9 +426,30 @@ def _reconcile(session: Session, batch: AutomationBatch) -> list[tuple[Automatio
             wf_run: WorkflowRun | None = None
             try:
                 wf_id = uuid.UUID(job.production_run_id)
-                wf_run = session.get(WorkflowRun, wf_id)
-            except Exception:
+                wf_run = session.scalar(select(WorkflowRun).join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+                                        .where(WorkflowRun.id == wf_id, VideoProject.organization_id == batch.organization_id))
+            except ValueError:
                 wf_run = None
+
+            if wf_run is not None and (getattr(wf_run, "input_payload", None) or {}).get("production_intake") is True:
+                run = _durable_batch_snapshot(session, batch, job)
+                if run is not None:
+                    from production.remote_render import load_remote_run
+                    with production_scope(str(batch.organization_id)):
+                        run = load_remote_run(run.id, session) or run
+                    job.state = _map_run_state(run.status)
+                    if job.state == "FAILED":
+                        job.error_code = run.status.value
+                        job.error_message = run.error_message
+                    progress, stage = run.progress_pct, run.current_stage
+                    if wf_run.state == "PUBLISHING":
+                        job.state = publication_state = "PUBLISHING"
+                    elif wf_run.state == "PUBLISHED":
+                        job.state, publication_state = "COMPLETED", "PUBLISHED"
+                    elif wf_run.state == "APPROVED" and job.auto_publish_policy == "AUTO_SCHEDULE":
+                        publication_state = "READY"
+                projections.append((job, progress, stage, publication_state))
+                continue
 
             if wf_run is not None:
                 wf_state = (wf_run.state or "").upper()
@@ -369,11 +503,21 @@ def _reconcile(session: Session, batch: AutomationBatch) -> list[tuple[Automatio
                 job.state = mapped
             else:
                 # 2. Fallback to run_repository (legacy/auto_production)
-                run = run_repository.get(job.production_run_id)
+                from production.remote_render import load_remote_run, remote_render_enabled
+
+                with production_scope(str(batch.organization_id)):
+                    remote = (load_remote_run(job.production_run_id, session)
+                              if job.error_code == LEGACY_BATCH_RECOVERY_REQUIRED and remote_render_enabled() else None)
+                    run = remote or run_repository.get(job.production_run_id)
                 if run is not None:
                     progress = run.progress_pct
                     stage = run.current_stage
                     mapped = _map_run_state(run.status)
+                    if job.error_code == LEGACY_BATCH_RECOVERY_REQUIRED:
+                        if remote is None and mapped not in TERMINAL_STATES | {"REVIEW_PENDING"}:
+                            projections.append((job, progress, stage, publication_state))
+                            continue
+                        job.error_code = job.error_message = None
 
                     # Sync generated thumbnails from run
                     if run.thumbnail_urls and not job.thumbnail_urls:
@@ -445,6 +589,7 @@ def _response(batch: AutomationBatch, projections: list[tuple[AutomationJob, int
     ]
     return AutomationBatchResponse(
         id=batch.id,
+        execution_mode=(getattr(batch, "settings", None) or {}).get("execution_mode"),
         name=batch.name,
         state=batch.state,
         approval_policy=batch.approval_policy,
@@ -466,14 +611,43 @@ async def create_automation_batch(
     session: Session = Depends(get_session),
 ) -> AutomationBatchResponse:
     _authorize(session, identity, organization_id, Permission.WORKFLOW_CREATE)
+    local_production = request.execution_mode == "LOCAL_PRODUCTION"
+    request_fingerprint = None
+    if local_production:
+        canonical_request = json.dumps(
+            request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
+        ).encode()
+        request_fingerprint = hashlib.sha256(canonical_request).hexdigest()
+
+    def replay(batch: AutomationBatch) -> AutomationBatchResponse:
+        saved = (batch.settings or {}).get("request_fingerprint")
+        if (saved is not None or local_production) and (
+            saved != request_fingerprint or batch.requested_by_subject != identity.subject
+        ):
+            raise HTTPException(409, "Batch request changed. Submit it with a new key.")
+        return _response(batch, _reconcile(session, batch))
+
     existing = session.scalar(select(AutomationBatch).where(
         AutomationBatch.organization_id == organization_id,
         AutomationBatch.idempotency_key == idempotency_key,
     ))
     if existing is not None:
-        return _response(existing, _reconcile(session, existing))
+        return replay(existing)
+
+    if local_production:
+        from app.core.config import ConfigurationError
+        from app.infrastructure.render_job_repository import get_render_job_repository
+        from production.remote_render import remote_render_enabled
+
+        if not durable_production_enabled() or not remote_render_enabled():
+            raise HTTPException(503, "Local Production requires the durable queue and remote Windows render configuration.")
+        try:
+            get_render_job_repository(session)
+        except ConfigurationError as exc:
+            raise HTTPException(503, "Local Production requires the PostgreSQL render queue.") from exc
 
     if request.auto_schedule:
+        _authorize(session, identity, organization_id, Permission.PUBLISH_EXECUTE)
         connection = session.scalar(
             select(PublisherConnection).where(
                 PublisherConnection.id == request.youtube_publisher_connection_id,
@@ -485,7 +659,7 @@ async def create_automation_batch(
         if connection is None:
             raise HTTPException(status_code=422, detail="Selected YouTube publisher connection is unavailable")
 
-    batch = AutomationBatch(
+    batch_values = dict(
         organization_id=organization_id,
         name=request.name.strip(),
         approval_policy=request.approval_policy,
@@ -495,13 +669,27 @@ async def create_automation_batch(
         settings={
             "language": request.language,
             "run_environment": request.run_environment,
+            "execution_mode": request.execution_mode,
+            "request_fingerprint": request_fingerprint,
             "youtube_publisher_connection_id": (
                 str(request.youtube_publisher_connection_id) if request.youtube_publisher_connection_id else None
             ),
         },
     )
-    session.add(batch)
-    session.flush()
+    if local_production:
+        batch_id = session.scalar(insert(AutomationBatch).values(**batch_values).on_conflict_do_nothing(
+            constraint="uq_automation_batches_org_idempotency",
+        ).returning(AutomationBatch.id))
+        if batch_id is None:
+            return replay(session.scalars(select(AutomationBatch).where(
+                AutomationBatch.organization_id == organization_id,
+                AutomationBatch.idempotency_key == idempotency_key,
+            )).one())
+        batch = session.get(AutomationBatch, batch_id)
+    else:
+        batch = AutomationBatch(**batch_values)
+        session.add(batch)
+        session.flush()
 
     start_dt: datetime | None = None
     if request.auto_schedule and request.schedule_start_at:
@@ -534,6 +722,16 @@ async def create_automation_batch(
             job.state = "QUEUED"
         session.add(job)
         jobs.append(job)
+    if local_production:
+        try:
+            session.flush()
+            for job in jobs:
+                _stage_batch_job(session, batch, job, durable=True)
+            session.commit()
+        except ValueError as exc:
+            session.rollback()
+            raise HTTPException(422, "Invalid Production script or batch configuration.") from exc
+        return _response(batch, _reconcile(session, batch))
     session.commit()
 
     for job in jobs:
@@ -541,6 +739,7 @@ async def create_automation_batch(
             try:
                 await _launch_job(session, batch, job)
             except Exception as exc:
+                session.rollback()
                 job.state = "FAILED"
                 job.error_code = type(exc).__name__[:96]
                 job.error_message = str(exc)[:4000]
@@ -593,6 +792,8 @@ async def cancel_automation_batch(
     if batch is None:
         raise HTTPException(status_code=404, detail="Automation batch not found")
     jobs = list(session.scalars(select(AutomationJob).where(AutomationJob.batch_id == batch.id)))
+    if durable_production_enabled() and any(_durable_batch_snapshot(session, batch, job) for job in jobs):
+        raise HTTPException(409, "Hủy batch dùng hàng đợi PostgreSQL chưa được hỗ trợ.")
     for job in jobs:
         if job.production_run_id and job.state not in TERMINAL_STATES:
             cancelled_via_orchestrator = False
@@ -624,7 +825,7 @@ async def cancel_automation_batch(
             job.state = "CANCELLED"
     batch.state = "CANCELLED"
     session.commit()
-    return _response(batch, [(job, 0, "Đã hủy") for job in jobs])
+    return _response(batch, [(job, 0, "Đã hủy", "NOT_REQUESTED") for job in jobs])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -755,6 +956,8 @@ async def retry_automation_job(
     ))
     if batch is None or job is None:
         raise HTTPException(status_code=404, detail="Automation job not found")
+    if durable_production_enabled() and job.production_run_id and _durable_batch_snapshot(session, batch, job):
+        raise HTTPException(409, "Thử lại lượt dùng hàng đợi PostgreSQL cần đối soát checkpoint.")
     if job.production_run_id:
         run = run_repository.get(job.production_run_id)
         if run and run.status in FAILED_RUN_STATES:
@@ -910,9 +1113,11 @@ async def schedule_automation_job(
     session: Session = Depends(get_session),
 ) -> AutomationBatchResponse:
     _authorize(session, identity, organization_id, Permission.WORKFLOW_ADVANCE)
+    if request.auto_publish_policy == "AUTO_SCHEDULE":
+        _authorize(session, identity, organization_id, Permission.PUBLISH_EXECUTE)
     batch = session.scalar(select(AutomationBatch).where(
         AutomationBatch.id == batch_id, AutomationBatch.organization_id == organization_id
-    ))
+    ).with_for_update())
     job = session.scalar(select(AutomationJob).where(
         AutomationJob.id == job_id, AutomationJob.batch_id == batch_id
     ))
@@ -960,9 +1165,10 @@ async def batch_schedule_jobs(
     session: Session = Depends(get_session),
 ) -> AutomationBatchResponse:
     _authorize(session, identity, organization_id, Permission.WORKFLOW_ADVANCE)
+    _authorize(session, identity, organization_id, Permission.PUBLISH_EXECUTE)
     batch = session.scalar(select(AutomationBatch).where(
         AutomationBatch.id == batch_id, AutomationBatch.organization_id == organization_id
-    ))
+    ).with_for_update())
     if batch is None:
         raise HTTPException(status_code=404, detail="Automation batch not found")
     if request.platform != "YOUTUBE":

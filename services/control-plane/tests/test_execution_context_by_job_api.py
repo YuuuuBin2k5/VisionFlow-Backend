@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker, Session
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
@@ -55,35 +56,36 @@ def _base_env(pem_bytes: bytes, db_url: str) -> dict[str, str]:
 
 
 class ExecutionContextByJobApiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        from alembic.config import Config
-        from alembic import command as alembic_command
-
-        cls.db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
-        cls.pem = _make_rsa_key()
-        cls.env = _base_env(cls.pem, cls.db_url)
-
-        cls.engine = create_engine(cls.db_url)
-        cls.SessionFactory = sessionmaker(bind=cls.engine)
-
-        alembic_cfg = Config(str(SERVICE_ROOT / "alembic.ini"))
-        alembic_cfg.set_main_option("sqlalchemy.url", cls.db_url)
-
-        with cls.engine.connect() as conn:
-            conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE;"))
-            conn.execute(text("CREATE SCHEMA public;"))
-            conn.commit()
-
-        alembic_command.upgrade(alembic_cfg, "head")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.engine.dispose()
-
     def setUp(self) -> None:
-        self.session = self.SessionFactory()
-        self._clear_tables()
+        from app.infrastructure.models import OrganizationMembership, User
+
+        self.db_url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+        if not self.db_url:
+            self.skipTest("Set VISIONFLOW_TEST_POSTGRES_URL to a dedicated localhost test database")
+        parsed = make_url(self.db_url)
+        if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+            self.fail("Execution context tests require an explicit localhost PostgreSQL test URL")
+
+        self.pem = _make_rsa_key()
+        self.env = _base_env(self.pem, self.db_url)
+        schema = "vf_execution_test_" + uuid.uuid4().hex
+        raw_engine = create_engine(self.db_url, connect_args={"connect_timeout": 5})
+        self.addCleanup(raw_engine.dispose)
+        with raw_engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+
+        def drop_test_schema():
+            with raw_engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+        self.addCleanup(drop_test_schema)
+        self.engine = raw_engine.execution_options(schema_translate_map={None: schema})
+        Organization.metadata.create_all(
+            self.engine,
+            tables=[model.__table__ for model in (Organization, User, OrganizationMembership, VideoProject, WorkflowRun, WorkflowStep)],
+        )
+        self.session = sessionmaker(bind=self.engine)()
+        self.addCleanup(self.session.close)
 
         self.org_id = uuid.uuid4()
         self.organization = Organization(
@@ -130,21 +132,6 @@ class ExecutionContextByJobApiTests(unittest.TestCase):
         )
         self.session.add(self.run)
         self.session.commit()
-
-    def tearDown(self) -> None:
-        self.session.close()
-
-    def _clear_tables(self) -> None:
-        with self.engine.connect() as conn:
-            conn.execute(
-                text(
-                    "TRUNCATE TABLE workflow_audit_events, command_receipts, outbox_events, "
-                    "workflow_steps, creative_scenes, creative_document_versions, "
-                    "creative_documents, workflow_runs, video_projects, organization_memberships, "
-                    "users, organizations CASCADE;"
-                )
-            )
-            conn.commit()
 
     def _sign_token(self, subject: str, scopes: list[str] | None = None) -> str:
         with patch.dict(os.environ, self.env, clear=True):
@@ -213,10 +200,31 @@ class ExecutionContextByJobApiTests(unittest.TestCase):
         self.assertTrue(data["has_active_attempt"])
 
         # Prove read-only (attempt_count does not change)
-        db_session = self.SessionFactory()
-        step_db = db_session.get(WorkflowStep, step.id)
-        self.assertEqual(3, step_db.attempt_count)
-        db_session.close()
+        with Session(self.engine) as db_session:
+            step_db = db_session.get(WorkflowStep, step.id)
+            self.assertEqual(3, step_db.attempt_count)
+
+    def test_canceled_run_does_not_advertise_historical_attempt_as_active(self) -> None:
+        self.run.state = "CANCELED"
+        self.session.add(WorkflowStep(
+            workflow_run_id=self.run.id,
+            step_key="script",
+            state="PLANNING",
+            attempt_count=3,
+        ))
+        self.session.commit()
+        token = self._sign_token("service|visionflow-intelligence-worker", ["workflow:narration:complete"])
+        client = self._app_client()
+        with patch.dict(os.environ, self.env, clear=True):
+            response = client.get(
+                self._url("mysql-job-12345"),
+                params={"organization_id": str(self.org_id)},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        self.assertEqual(200, response.status_code, msg=response.text)
+        self.assertEqual("CANCELED", response.json()["state"])
+        self.assertFalse(response.json()["has_active_attempt"])
+        self.assertIsNone(response.json()["narration_attempt_id"])
 
     def test_successful_lookup_without_active_attempt(self) -> None:
         # No script step exists in DB

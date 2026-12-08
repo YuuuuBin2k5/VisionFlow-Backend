@@ -44,6 +44,18 @@ from production.quality_orchestrator import quality_orchestrator
 from production.channel_profile import channel_profile_registry, ChannelProfile
 
 
+
+def attach_review_evidence(run):
+    import hashlib
+    if not run.render_artifact:
+        run.render_artifact = RenderArtifact(run_id=run.id, output_path_ref="fixture.mp4", duration_seconds=5)
+    run.render_artifact.checksum_sha256 = hashlib.sha256(b"review unit fixture").hexdigest()
+    if run.render_artifact.internal_file_path:
+        run.render_artifact.checksum_sha256 = hashlib.sha256(Path(run.render_artifact.internal_file_path).read_bytes()).hexdigest()
+    run.quality_report = QualityReport(report_id=f"qc_{run.id}", run_id=run.id, stage_name="final_qc",
+        overall_status=QualityStatus.PASS, axes={name: QualityAxisReport(status=QualityStatus.PASS)
+        for name in ("technical", "visual", "content", "edit", "rights", "story")})
+
 @pytest.fixture
 def clean_pilot_env(tmp_path):
     """Sets up isolated storage directories for testing."""
@@ -134,6 +146,7 @@ def test_scene_level_feedback_and_8_axis_review(clean_pilot_env):
     """Verifies human operator review submission with 8-axis ratings and scene-level feedback."""
     req = AutoVideoRequest(request_id="req_rev", instruction="Human review test", run_environment=RunEnvironment.PILOT)
     run = ProductionRun(id="run_rev", request=req, status=ProductionRunStatus.READY, run_environment=RunEnvironment.PILOT)
+    attach_review_evidence(run)
     run_repository.create(run)
 
     ratings = HumanReviewRatings(
@@ -193,7 +206,11 @@ def test_first_pass_quality_tracking(clean_pilot_env, tmp_path):
          patch.object(quality_orchestrator.semantic_evaluator, "evaluate", return_value=(pass_axis, pass_axis)), \
          patch.object(quality_orchestrator.editorial_evaluator, "evaluate", return_value=pass_axis):
         qc_report = quality_orchestrator.run_post_render_qc(run, artifact, attempt=1)
-        assert run.first_pass_qc_pass is True
+        assert run.first_pass_qc_pass is False
+        assert run.status == ProductionRunStatus.NEEDS_REVIEW
+
+    attach_review_evidence(run)
+    run_repository.update(run)
 
     # Review pass 1 without auto fix or manual interventions
     ratings = HumanReviewRatings()
@@ -314,6 +331,7 @@ def test_channel_profile_recommendation_and_approval(clean_pilot_env):
                 file_size_bytes=1000,
             ),
         )
+        attach_review_evidence(run)
         run_repository.create(run)
 
         # Submit human review

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -52,6 +53,7 @@ class TechnicalQCEvaluator:
         evidence: List[str] = []
         blockers: List[str] = []
         warnings: List[str] = []
+        incomplete = False
 
         # 1. File existence and non-zero size
         file_path = getattr(artifact, "internal_file_path", None)
@@ -132,8 +134,13 @@ class TechnicalQCEvaluator:
                 warnings.append(f"Duration drift ({drift_ms:.1f}ms) exceeds strict broadcast threshold (100ms).")
 
         # 4. Black Frame Detection with Intentional Outro Fade Exclusion (Section 5)
-        black_periods = self._detect_black_frames(file_path)
-        for b_start, b_end, b_dur in black_periods:
+        frame_diagnostics = self._run_diagnostic(
+            file_path, "-vf", "blackdetect=d=0.4:pic_th=0.98:pix_th=0.06,freezedetect=n=-50dB:d=2.0", "-an",
+        )
+        if frame_diagnostics is None:
+            incomplete = True
+            warnings.append("TECHNICAL_CHECK_UNAVAILABLE: Black frame and freeze detection did not complete.")
+        for b_start, b_end, b_dur in self._black_intervals(frame_diagnostics or ""):
             if b_dur >= self.black_frame_threshold_sec:
                 # Check if this black period is at the very end of the video
                 is_ending_fade = abs(b_end - rendered_dur) <= 0.8
@@ -153,8 +160,7 @@ class TechnicalQCEvaluator:
                     blockers.append(f"Accidental black frame detected at {b_start:.2f}s - {b_end:.2f}s ({b_dur:.2f}s > {self.black_frame_threshold_sec}s).")
 
         # 5. Freeze / Stall Detection (Section 6)
-        freezes = self._detect_frozen_frames(file_path)
-        for f_start, f_end, f_dur in freezes:
+        for f_start, f_end, f_dur in self._freeze_intervals(frame_diagnostics or "", rendered_dur):
             if f_dur >= 2.0:
                 # Distinguish intentional Ken Burns / static hold from accidental freeze
                 is_intentional_still = False
@@ -173,10 +179,15 @@ class TechnicalQCEvaluator:
 
         # 6. Audio Loudness & Clipping Verification (Section 7)
         audio_metrics = self._inspect_audio(file_path)
-        if audio_metrics.get("max_volume_db", -99.0) >= -0.1:
-            warnings.append(f"Peak audio clipping detected ({audio_metrics.get('max_volume_db')} dBFS >= -0.1dBFS).")
-        if audio_metrics.get("mean_volume_db", -99.0) <= -45.0:
-            blockers.append(f"Audio level is unacceptably silent (mean: {audio_metrics.get('mean_volume_db')} dBFS).")
+        if audio_metrics is None:
+            incomplete = True
+            warnings.append("TECHNICAL_CHECK_UNAVAILABLE: Audio levels could not be measured.")
+        else:
+            peak, mean = audio_metrics["max_volume_db"], audio_metrics["mean_volume_db"]
+            if peak >= -0.1:
+                warnings.append(f"Peak audio clipping detected ({peak} dBFS >= -0.1dBFS).")
+            if mean <= -45.0:
+                blockers.append(f"Audio level is unacceptably silent (mean: {mean} dBFS).")
 
         # 7. Subtitle Safe Zone & Alignment Validation (Section 8, 9)
         if editor_plan and editor_plan.subtitle_track and editor_plan.subtitle_track.chunks:
@@ -199,6 +210,9 @@ class TechnicalQCEvaluator:
         if blockers:
             status = QualityStatus.FAIL
             score = max(0.0, round(0.40 - len(blockers) * 0.15, 2))
+        elif incomplete:
+            status = QualityStatus.NOT_EVALUATED
+            score = None
         elif warnings:
             status = QualityStatus.WARN
             score = max(0.70, round(1.0 - len(warnings) * 0.05, 2))
@@ -223,7 +237,7 @@ class TechnicalQCEvaluator:
             file_path,
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
             data = json.loads(res.stdout or "{}")
         except Exception:
             return {"has_streams": False}
@@ -257,24 +271,19 @@ class TechnicalQCEvaluator:
 
         return result
 
-    def _detect_black_frames(self, file_path: str) -> List[Tuple[float, float, float]]:
-        """
-        Runs FFmpeg blackdetect filter to detect black frame periods: (start, end, duration).
-        """
-        cmd = [
-            self.ffmpeg_bin,
-            "-i", file_path,
-            "-vf", "blackdetect=d=0.4:pic_th=0.98:pix_th=0.06",
-            "-an",
-            "-f", "null",
-            "-",
-        ]
+    def _run_diagnostic(self, file_path: str, *filters: str) -> str | None:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            output = res.stderr or ""
-        except Exception:
-            return []
+            result = subprocess.run(
+                [self.ffmpeg_bin, "-nostdin", "-xerror", "-i", file_path, *filters, "-f", "null", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=30,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.warning("FFmpeg diagnostic did not complete (%s)", type(exc).__name__)
+            return None
+        return result.stderr
 
+    @staticmethod
+    def _black_intervals(output: str) -> List[Tuple[float, float, float]]:
         black_intervals: List[Tuple[float, float, float]] = []
         # Parse blackdetect output: black_start:1.2 black_end:2.0 black_duration:0.8
         for match in re.finditer(r"black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)", output):
@@ -285,66 +294,33 @@ class TechnicalQCEvaluator:
 
         return black_intervals
 
-    def _detect_frozen_frames(self, file_path: str) -> List[Tuple[float, float, float]]:
-        """
-        Runs FFmpeg freezedetect filter to find frozen frame periods: (start, end, duration).
-        """
-        cmd = [
-            self.ffmpeg_bin,
-            "-i", file_path,
-            "-vf", "freezedetect=n=-50dB:d=2.0",
-            "-an",
-            "-f", "null",
-            "-",
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            output = res.stderr or ""
-        except Exception:
-            return []
-
+    @staticmethod
+    def _freeze_intervals(output: str, duration: float) -> List[Tuple[float, float, float]]:
         freezes: List[Tuple[float, float, float]] = []
-        starts = re.findall(r"freeze_start:\s*([0-9.]+)", output)
-        ends = re.findall(r"freeze_end:\s*([0-9.]+)", output)
-        durs = re.findall(r"freeze_duration:\s*([0-9.]+)", output)
-
-        for i in range(min(len(starts), len(ends))):
-            s = float(starts[i])
-            e = float(ends[i])
-            d = float(durs[i]) if i < len(durs) else (e - s)
-            freezes.append((s, e, d))
+        start = None
+        for kind, value in re.findall(r"freeze_(start|end):\s*([0-9.]+)", output):
+            timestamp = float(value)
+            if kind == "start":
+                start = timestamp
+            elif start is not None:
+                freezes.append((start, timestamp, timestamp - start))
+                start = None
+        # FFmpeg emits no freeze_end when the still frame persists to EOF.
+        if start is not None and duration > start:
+            freezes.append((start, duration, duration - start))
 
         return freezes
 
-    def _inspect_audio(self, file_path: str) -> Dict[str, float]:
+    def _inspect_audio(self, file_path: str) -> Dict[str, float] | None:
         """
         Measures max_volume and mean_volume in dBFS using FFmpeg volumedetect filter.
         """
-        cmd = [
-            self.ffmpeg_bin,
-            "-i", file_path,
-            "-vn",
-            "-af", "volumedetect",
-            "-f", "null",
-            "-",
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            output = res.stderr or ""
-        except Exception:
-            return {"max_volume_db": -20.0, "mean_volume_db": -25.0}
-
-        max_vol = -20.0
-        mean_vol = -25.0
-        m_max = re.search(r"max_volume:\s*(-?[0-9.]+)\s*dB", output)
-        if m_max:
-            max_vol = float(m_max.group(1))
-
-        m_mean = re.search(r"mean_volume:\s*(-?[0-9.]+)\s*dB", output)
-        if m_mean:
-            mean_vol = float(m_mean.group(1))
-
-        return {"max_volume_db": max_vol, "mean_volume_db": mean_vol}
+        output = self._run_diagnostic(file_path, "-vn", "-af", "volumedetect")
+        measures = re.findall(r"\b(max|mean)_volume:\s*(-inf|-?\d+(?:\.\d+)?)\s*dB", output or "")
+        metrics = {f"{name}_volume_db": float(value) for name, value in measures}
+        if len(metrics) != 2 or any(value > 0 or math.isnan(value) for value in metrics.values()):
+            return None
+        return metrics
 
 
 # Singleton instance

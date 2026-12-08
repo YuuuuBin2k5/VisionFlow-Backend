@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import httpx
 import requests
 
 from worker.control_plane_retry import ControlPlaneError, RetryPolicy, retry_delay
@@ -82,6 +83,35 @@ def test_retry_after_shared_between_claim_and_heartbeat(tmp_path):
     assert len(session.calls) == 1
     clock.now = 30
     assert api.claim_job() is None
+
+
+@pytest.mark.parametrize("status, category", [(429, "RATE_LIMITED"), (401, "AUTH_FAILURE")])
+def test_completion_success_preserves_newer_heartbeat_failure(tmp_path, status, category):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def respond(request):
+        if request.url.path.endswith("/complete"):
+            entered.set()
+            assert release.wait(timeout=5)
+            return httpx.Response(200, json={"status": "COMPLETED"})
+        return httpx.Response(status, headers={"Retry-After": "30"})
+
+    config = WorkerConfig("https://api.example.com", "desktop-test", "test-token", tmp_path)
+    job = {"job_id": str(uuid.uuid4()), "attempt": 1}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport, ThreadPoolExecutor(max_workers=1) as pool:
+        client = WorkerHttpClient(config, session=transport, policy=RetryPolicy(clock=Clock(), jitter=lambda: 0))
+        completion = pool.submit(client.complete_job, job, {})
+        assert entered.wait(timeout=5)
+        try:
+            with pytest.raises(ControlPlaneError, match=category):
+                client.heartbeat(job)
+        finally:
+            release.set()
+        assert completion.result(timeout=5) == {"status": "COMPLETED"}
+        with pytest.raises(ControlPlaneError, match=category) as error:
+            client.claim_job()
+        assert error.value.deferred
 
 
 def test_circuit_three_limits_then_single_probe(tmp_path):

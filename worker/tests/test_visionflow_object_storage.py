@@ -19,7 +19,7 @@ class ObjectStorageSettingsTests(unittest.TestCase):
 
     def test_accepts_r2_compatible_settings(self):
         values = {
-            "VISIONFLOW_OBJECT_STORE_ENDPOINT": "https://example.r2.cloudflarestorage.com",
+            "VISIONFLOW_OBJECT_STORE_ENDPOINT": f"https://{'a' * 32}.r2.cloudflarestorage.com",
             "VISIONFLOW_OBJECT_STORE_BUCKET": "visionflow-assets",
             "VISIONFLOW_OBJECT_STORE_ACCESS_KEY_ID": "key",
             "VISIONFLOW_OBJECT_STORE_SECRET_ACCESS_KEY": "secret",

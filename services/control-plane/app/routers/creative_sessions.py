@@ -83,10 +83,6 @@ class CreateWorkflowDraftRequest(BaseModel):
 
 
 def _get_manager(session) -> ManageCreativeSession:
-    # Use real adapter config falling back to env if enabled
-    import os
-    env_enabled = os.getenv("VISIONFLOW_GEMINI_ENV_FALLBACK_ENABLED", "false").lower() == "true"
-    env_key = os.getenv("GEMINI_API_KEY")
     adapter = GeminiCreativePlanningAdapter()
 
     # We pass session maker wrapper to the manager service
@@ -95,8 +91,6 @@ def _get_manager(session) -> ManageCreativeSession:
     return ManageCreativeSession(
         session_maker=sm,
         provider_adapter=adapter,
-        env_fallback_enabled=env_enabled,
-        env_fallback_key=env_key,
     )
 
 
@@ -105,6 +99,10 @@ logger_router = logging.getLogger(__name__)
 
 def _handle_exception(exc: Exception) -> JSONResponse:
     """Helper to map exception categories into RFC 7807 problem responses."""
+    from production.spend_policy import BudgetGateError
+    if isinstance(exc, BudgetGateError):
+        return JSONResponse(status_code=409, content={'type': exc.code, 'title': 'Provider budget review required',
+            'detail': 'Chưa được phép gọi AI với ngân sách hiện tại. Hãy kiểm tra hạn mức, model và các khoản chờ đối soát.'})
     # Log 5xx-class exceptions with full detail to surface root cause in Render logs
     if isinstance(exc, (ProviderUnavailable, PromptBaselineUnavailable)):
         logger_router.error(

@@ -173,6 +173,9 @@ def reset_one(
     redis_stream: str,
     dry_run: bool,
 ) -> bool:
+    if (run.input_payload or {}).get("production_intake") is True:
+        print(f"  SKIP {run.id}: Production workflow uses its own dispatcher")
+        return False
     current_state = run.state
     title_safe = str(project.title or "").encode("ascii", errors="ignore").decode("ascii") or "Untitled"
     print(f"  Workflow : {run.id}")

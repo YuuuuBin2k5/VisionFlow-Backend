@@ -25,8 +25,9 @@ from app.infrastructure.models import (
 class SqlAlchemyWorkflowProgressionRepository:
     """Serialized PostgreSQL transitions with idempotent worker-result submission."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, *, commit_on_advance: bool = True) -> None:
         self._session = session
+        self._commit_on_advance = commit_on_advance
 
     def advance(self, command: AdvanceWorkflowCommand) -> WorkflowTransitionResult:
         try:
@@ -45,9 +46,60 @@ class SqlAlchemyWorkflowProgressionRepository:
         )
         if workflow_run is None:
             raise LookupError(f"workflow run '{command.workflow_run_id}' was not found")
+        if (getattr(workflow_run, "input_payload", None) or {}).get("production_intake") is True:
+            if command.target_state in {WorkflowState.APPROVAL_PENDING, WorkflowState.APPROVED}:
+                raise WorkflowStateConflict("Production approval requires the reviewed render revision")
+            if command.target_state == WorkflowState.PUBLISHED:
+                evidence = command.output_payload
+                if (not evidence.get("verified_channel_id")
+                        or evidence.get("verified_processing_status") != "succeeded"
+                        or evidence.get("verified_privacy_status") != "unlisted"):
+                    raise WorkflowStateConflict("Production publication requires provider verification")
 
         current_state = WorkflowState(workflow_run.state)
         if current_state == command.target_state:
+            if command.target_state == WorkflowState.APPROVED:
+                expected_sha = command.output_payload.get("expected_artifact_sha256")
+                expected_rev = command.output_payload.get("expected_revision")
+                if expected_sha is not None or expected_rev is not None:
+                    approval_row = self._session.scalar(
+                        select(PublishApproval).where(
+                            PublishApproval.workflow_run_id == workflow_run.id,
+                            PublishApproval.decision == "approved",
+                        )
+                    )
+                    if approval_row is None:
+                        self._session.rollback()
+                        raise WorkflowStateConflict(
+                            "STALE_APPROVAL: Active approval receipt is missing or revoked; refresh preview before approving"
+                        )
+                    approved_asset = (
+                        self._session.get(MediaAsset, approval_row.export_asset_id)
+                        if approval_row is not None
+                        else None
+                    )
+                    actual_sha = (
+                        (approved_asset.checksum_sha256 or "").lower()
+                        if approved_asset is not None
+                        else ""
+                    )
+                    actual_rev = (
+                        (approved_asset.metadata_json or {}).get("review_revision")
+                        if approved_asset is not None and isinstance(approved_asset.metadata_json, dict)
+                        else None
+                    )
+                    if expected_sha is not None and (
+                        not actual_sha or str(expected_sha).strip().lower() != actual_sha
+                    ):
+                        self._session.rollback()
+                        raise WorkflowStateConflict(
+                            "STALE_APPROVAL: Rendered MP4 checksum changed; refresh preview before approving"
+                        )
+                    if expected_rev is not None and actual_rev is not None and expected_rev != actual_rev:
+                        self._session.rollback()
+                        raise WorkflowStateConflict(
+                            "STALE_APPROVAL: Revision changed; refresh preview before approving"
+                        )
             self._session.rollback()
             return WorkflowTransitionResult(
                 workflow_run_id=uuid.UUID(str(workflow_run.id)),
@@ -123,7 +175,10 @@ class SqlAlchemyWorkflowProgressionRepository:
                 trace_id=command.trace_id,
             )
         )
-        self._session.commit()
+        if self._commit_on_advance:
+            self._session.commit()
+        else:
+            self._session.flush()
         return WorkflowTransitionResult(
             workflow_run_id=uuid.UUID(str(workflow_run.id)),
             state=command.target_state,
@@ -155,11 +210,18 @@ class SqlAlchemyWorkflowProgressionRepository:
             )
         )
         if existing:
+            checksum_changed = (existing.checksum_sha256 or "").lower() != checksum.lower()
             existing.object_key = object_key
             existing.content_type = content_type
             existing.byte_size = byte_size
             existing.checksum_sha256 = checksum
             existing.metadata_json = {"render_plan_hash": fingerprint}
+            if checksum_changed:
+                prior_approval = self._session.scalar(
+                    select(PublishApproval).where(PublishApproval.workflow_run_id == workflow_run.id)
+                )
+                if prior_approval is not None and prior_approval.decision == "approved":
+                    prior_approval.decision = "revoked"
         else:
             self._session.add(
                 MediaAsset(
@@ -179,12 +241,40 @@ class SqlAlchemyWorkflowProgressionRepository:
         asset = self._latest_final_export(workflow_run, command.organization_id)
         if asset is None:
             raise ValueError("APPROVED requires a persisted final export")
+        expected_sha = command.output_payload.get("expected_artifact_sha256")
+        if isinstance(expected_sha, str) and expected_sha.strip():
+            actual_sha = (asset.checksum_sha256 or "").lower()
+            if not actual_sha or expected_sha.strip().lower() != actual_sha:
+                raise WorkflowStateConflict(
+                    "STALE_APPROVAL: Rendered MP4 checksum changed; refresh preview before approving"
+                )
+        expected_revision = command.output_payload.get("expected_revision")
+        asset_revision = (asset.metadata_json or {}).get("review_revision") if isinstance(asset.metadata_json, dict) else None
+        if expected_revision is not None and asset_revision is not None and expected_revision != asset_revision:
+            raise WorkflowStateConflict(
+                "STALE_APPROVAL: Revision changed; refresh preview before approving"
+            )
         reviewer_subject = command.output_payload.get("reviewer_subject")
         if not isinstance(reviewer_subject, str) or not reviewer_subject.strip():
             raise ValueError("APPROVED requires a reviewer_subject")
         note = command.output_payload.get("note")
         if note is not None and not isinstance(note, str):
             raise ValueError("APPROVED note must be a string")
+        # Persist the exact approved asset & checksum on the approval step so later
+        # publish checks detect in-place artifact changes.
+        approval_step = self._session.scalar(
+            select(WorkflowStep).where(
+                WorkflowStep.workflow_run_id == workflow_run.id,
+                WorkflowStep.step_key == "approval",
+            )
+        )
+        if approval_step is not None:
+            approval_step.output_payload = {
+                **(approval_step.output_payload if isinstance(approval_step.output_payload, dict) else {}),
+                "approved_asset_id": str(asset.id),
+                "approved_artifact_sha256": asset.checksum_sha256,
+                "approved_revision": asset_revision,
+            }
         existing_approval = self._session.scalar(
             select(PublishApproval).where(PublishApproval.workflow_run_id == workflow_run.id)
         )
@@ -214,25 +304,86 @@ class SqlAlchemyWorkflowProgressionRepository:
         asset = None
         if approval is not None:
             asset = self._session.get(MediaAsset, approval.export_asset_id)
-        if asset is None or asset.workflow_run_id != workflow_run.id:
-            asset = self._session.scalar(
+        if (getattr(workflow_run, "input_payload", None) or {}).get("production_intake") is True:
+            step = self._session.scalar(select(WorkflowStep).where(
+                WorkflowStep.workflow_run_id == workflow_run.id, WorkflowStep.step_key == "production_approval",
+            ))
+            receipt = (step.output_payload or {}) if step is not None and step.state == "approved" else {}
+            if approval is None:
+                delegated = self._session.scalar(select(WorkflowStep).where(
+                    WorkflowStep.workflow_run_id == workflow_run.id, WorkflowStep.step_key == "delegated_publication",
+                    WorkflowStep.state == "authorized",
+                ))
+                if delegated is not None:
+                    receipt = delegated.output_payload
+                    asset = self._session.get(MediaAsset, uuid.UUID(receipt["artifact_id"]))
+            latest_export = self._session.scalar(
+                select(MediaAsset)
+                .where(
+                    MediaAsset.workflow_run_id == workflow_run.id,
+                    MediaAsset.media_kind == "final_export",
+                )
+                .order_by(MediaAsset.created_at.desc(), MediaAsset.id.desc())
+                .limit(1)
+            )
+            if (asset is None or asset.workflow_run_id != workflow_run.id
+                    or receipt.get("artifact_id") != str(asset.id)
+                    or (receipt.get("organization_id") and receipt["organization_id"] != str(asset.organization_id))
+                    or receipt.get("artifact_sha256") != asset.checksum_sha256
+                    or receipt.get("review_revision") != (asset.metadata_json or {}).get("review_revision")
+                    or (latest_export is not None and (
+                        latest_export.id != asset.id
+                        or latest_export.checksum_sha256 != asset.checksum_sha256
+                        or (latest_export.metadata_json or {}).get("review_revision") != receipt.get("review_revision")
+                    ))):
+                raise WorkflowStateConflict("Production publication requires a verified approval receipt")
+        else:
+            if approval is None:
+                revoked = self._session.scalar(
+                    select(PublishApproval).where(
+                        PublishApproval.workflow_run_id == workflow_run.id,
+                        PublishApproval.decision == "revoked",
+                    )
+                )
+                if revoked is not None:
+                    raise WorkflowStateConflict(
+                        "STALE_APPROVAL: Rendered MP4 changed after approval; re-approve before publishing"
+                    )
+                raise WorkflowStateConflict("PUBLISHING requires an approved final export")
+            if asset is None or asset.workflow_run_id != workflow_run.id:
+                raise WorkflowStateConflict("PUBLISHING requires an approved final export")
+            # Verify non-production approval still matches the current export checksum & asset.
+            approval_step = self._session.scalar(
+                select(WorkflowStep).where(
+                    WorkflowStep.workflow_run_id == workflow_run.id,
+                    WorkflowStep.step_key == "approval",
+                )
+            )
+            recorded_sha = (
+                (approval_step.output_payload or {}).get("approved_artifact_sha256")
+                if approval_step is not None and isinstance(approval_step.output_payload, dict)
+                else None
+            )
+            if recorded_sha and (asset.checksum_sha256 or "").lower() != str(recorded_sha).lower():
+                raise WorkflowStateConflict(
+                    "STALE_APPROVAL: Rendered MP4 checksum changed after approval; re-approve before publishing"
+                )
+            latest_export = self._session.scalar(
                 select(MediaAsset)
                 .where(
                     MediaAsset.workflow_run_id == workflow_run.id,
                     MediaAsset.media_kind.in_(["final_export", "video", "rendered_video", "export"]),
                 )
-                .order_by(MediaAsset.created_at.desc())
+                .order_by(MediaAsset.created_at.desc(), MediaAsset.id.desc())
+                .limit(1)
             )
-            if asset is not None and approval is None:
-                approval = PublishApproval(
-                    workflow_run_id=workflow_run.id,
-                    export_asset_id=asset.id,
-                    decision="approved",
-                    reviewer_subject="system_auto_publish",
-                    note="Auto-resolved final export artifact for publication",
+            if latest_export is not None and (
+                latest_export.id != asset.id
+                or (latest_export.checksum_sha256 or "").lower() != (asset.checksum_sha256 or "").lower()
+            ):
+                raise WorkflowStateConflict(
+                    "STALE_APPROVAL: A newer rendered video exists; re-approve before publishing"
                 )
-                self._session.add(approval)
-                self._session.flush()
 
         if asset is None or asset.workflow_run_id != workflow_run.id:
             raise WorkflowStateConflict("PUBLISHING requires an approved final export")
@@ -242,6 +393,7 @@ class SqlAlchemyWorkflowProgressionRepository:
             "content_type": asset.content_type,
             "byte_size": asset.byte_size,
             "checksum_sha256": asset.checksum_sha256,
+            "review_revision": (asset.metadata_json or {}).get("review_revision") if isinstance(asset.metadata_json, dict) else None,
         }
 
     def _latest_final_export(self, workflow_run: WorkflowRun, organization_id: uuid.UUID) -> MediaAsset | None:
@@ -289,7 +441,7 @@ class SqlAlchemyWorkflowProgressionRepository:
             workflow_run_id=workflow_run.id,
             publisher_connection_id=uuid.UUID(connection_id),
             attempt_number=next_attempt_number,
-            state="pending",
+            state="requested",
             requested_by_subject=requested_by.strip(),
         )
         self._session.add(attempt)

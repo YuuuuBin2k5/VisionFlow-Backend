@@ -74,6 +74,12 @@ from production.orchestrator import orchestrator
 from production.repositories.run_repository import run_repository
 
 
+@pytest.fixture(autouse=True)
+def offline_pipeline_cases(request):
+    if request.node.name in {'test_input_mode_convergence', 'test_partial_visual_regeneration', 'test_partial_voice_regeneration'}:
+        request.getfixturevalue('offline_production_runtime')
+
+
 class TestPhase5EditorPlanner(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
@@ -1058,7 +1064,9 @@ class TestPhase5EditorPlanner(unittest.IsolatedAsyncioTestCase):
             await orchestrator._execute_pipeline(run.id)
 
             completed_run = run_repository.get(run.id)
-            self.assertIn(completed_run.status, (ProductionRunStatus.READY, ProductionRunStatus.TIMELINE_READY))
+            self.assertEqual(completed_run.status, ProductionRunStatus.NEEDS_REVIEW, completed_run.error_message)
+            self.assertIsNotNone(completed_run.render_artifact)
+            self.assertIsNone(completed_run.quality_report.score)
             self.assertIsNotNone(completed_run.editor_plan)
             self.assertTrue(completed_run.editor_plan.is_render_ready)
 

@@ -26,11 +26,17 @@ import requests
 
 from production.contracts import AssetCandidate, RightsState, VisualIntent
 from production.license_gate import LicenseDecision, LicenseGate
+from production.provider_quota import record_provider_quota
 from production.visual_verifier import VerificationRisk, VisualVerificationResult, VisualVerifier
 
 logger = logging.getLogger("visionflow.production.stock_pipeline")
 DAY_SECONDS = 24 * 60 * 60
-DEFAULT_CACHE_PATH = Path(__file__).resolve().parent / ".stock_provider_cache.json"
+DEFAULT_CACHE_PATH = Path(
+    os.getenv(
+        "VISIONFLOW_STOCK_CACHE_PATH",
+        str(Path(__file__).resolve().parent / ".stock_provider_cache.json"),
+    )
+)
 QUERY_EXPANDER_VERSION = "safe-v1"
 PREPROCESSING_VERSION = "rgb-center-frame-v1"
 PROVIDER_CACHE_VERSION = "stock-provider-v2"
@@ -122,6 +128,7 @@ class NormalizedAssetCandidate:
     metadata_text: str = ""
     local_path: str | None = None
     prepared_path: str | None = None
+    materialized_sha256: str | None = None
     decision_trace: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -242,7 +249,11 @@ class StockProvider(ABC):
         return destination
 
 
-class PexelsProvider(StockProvider):
+from production.credential_resolver import ScopedProviderCredential
+
+
+class PexelsProvider(ScopedProviderCredential, StockProvider):
+    credential_provider = "pexels"
     name = "pexels"
 
     def __init__(self, api_key: str | None = None, cache: JsonTTLCache | None = None, timeout_sec: float = 12):
@@ -266,6 +277,7 @@ class PexelsProvider(StockProvider):
             params={"query": query, "per_page": limit, "orientation": "portrait"},
             timeout=self.timeout_sec,
         )
+        record_provider_quota(self.name, response.status_code, response.headers)
         if response.status_code == 429:
             raise RuntimeError(f"PEXELS_RATE_LIMITED:{response.headers.get('Retry-After', '')}")
         response.raise_for_status()
@@ -302,15 +314,25 @@ class PexelsProvider(StockProvider):
         )
 
 
-class PixabayProvider(StockProvider):
+class PixabayProvider(ScopedProviderCredential, StockProvider):
+    credential_provider = "pixabay"
     name = "pixabay"
 
-    def __init__(self, api_key: str | None = None, cache: JsonTTLCache | None = None, timeout_sec: float = 12):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        cache: JsonTTLCache | None = None,
+        timeout_sec: float = 12,
+        min_request_interval_sec: float = 1.1,
+    ):
         self.api_key = api_key or os.getenv("PIXABAY_API_KEY", "")
         self.cache = cache or JsonTTLCache()
         self.rate_limit_remaining: int | None = None
         self.rate_limit_reset: int | None = None
         self.timeout_sec = timeout_sec
+        self.min_request_interval_sec = max(0.0, min_request_interval_sec)
+        self._request_lock = asyncio.Lock()
+        self._next_request_at = 0.0
         self.bytes_downloaded = 0
 
     async def search(self, query: str, limit: int = 20) -> list[NormalizedAssetCandidate]:
@@ -321,21 +343,40 @@ class PixabayProvider(StockProvider):
         cached = self.cache.get(key)
         if cached is not None:
             return [NormalizedAssetCandidate(**item) for item in cached]
-        response = await asyncio.to_thread(
-            requests.get,
-            "https://pixabay.com/api/videos/",
-            params={"key": self.api_key, "q": query, "per_page": limit, "safesearch": "true"},
-            timeout=self.timeout_sec,
-        )
+        response = await self._request(query, limit)
         self.rate_limit_remaining = _optional_int(response.headers.get("X-RateLimit-Remaining"))
         self.rate_limit_reset = _optional_int(response.headers.get("X-RateLimit-Reset"))
-        if response.status_code == 429:
-            raise RuntimeError(f"PIXABAY_RATE_LIMITED:{self.rate_limit_reset or ''}")
         response.raise_for_status()
         self.bytes_downloaded += len(response.content)
         results = [self.normalize(item) for item in response.json().get("hits", [])]
         self.cache.put(key, [_candidate_dump(item) for item in results])
         return results
+
+    async def _request(self, query: str, limit: int):
+        """Serialize bursts and retry one provider-directed rate-limit window."""
+        async with self._request_lock:
+            delay = self._next_request_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            for attempt in range(3):
+                response = await asyncio.to_thread(
+                    requests.get,
+                    "https://pixabay.com/api/videos/",
+                    params={"key": self.api_key, "q": query, "per_page": limit, "safesearch": "true"},
+                    timeout=self.timeout_sec,
+                )
+                record_provider_quota(self.name, response.status_code, response.headers)
+                self.rate_limit_remaining = _optional_int(response.headers.get("X-RateLimit-Remaining"))
+                self.rate_limit_reset = _optional_int(response.headers.get("X-RateLimit-Reset"))
+                self._next_request_at = time.monotonic() + self.min_request_interval_sec
+                if response.status_code != 429:
+                    return response
+                if attempt < 2:
+                    retry_after = _optional_int(response.headers.get("Retry-After"))
+                    reset_delay = retry_after or self.rate_limit_reset
+                    backoff = (reset_delay + 1) if reset_delay is not None else 5 * (attempt + 1)
+                    await asyncio.sleep(max(self.min_request_interval_sec, min(120, backoff)))
+            raise RuntimeError(f"PIXABAY_RATE_LIMITED:{self.rate_limit_reset or ''}")
 
     def normalize(self, raw: dict[str, Any]) -> NormalizedAssetCandidate:
         variants = raw.get("videos", {})
@@ -1367,11 +1408,14 @@ class FederatedStockResolver:
                     "trim_ms": round(trim_ms, 3),
                 }
                 suffix, content_type = ".mp4", "video/mp4"
-            digest = hashlib.sha256(materialized_path.read_bytes()).hexdigest()
+            from production.remote_manifest import sha256_file
+
+            digest = sha256_file(materialized_path)
             storage_ref = f"visionflow/production/stock/{run_id}/{scene_id}/{digest}{suffix}"
             storage.put_file(storage_ref, materialized_path, content_type)
             candidate.local_path = storage_ref
             candidate.prepared_path = storage_ref
+            candidate.materialized_sha256 = digest
             if candidate.decision_trace:
                 candidate.decision_trace["trim_output_path"] = storage_ref
                 logger.info(
@@ -1397,6 +1441,9 @@ class FederatedStockResolver:
 
 
 def to_legacy_candidate(item: NormalizedAssetCandidate, materialized_url: str | None = None) -> AssetCandidate:
+    from production.render_rights import stock_rights_receipt
+
+    receipt = stock_rights_receipt(item) if materialized_url else None
     return AssetCandidate(
         asset_id=f"{item.provider}_{item.provider_asset_id}",
         source_id=f"{item.provider}_{item.provider_asset_id}",
@@ -1432,6 +1479,7 @@ def to_legacy_candidate(item: NormalizedAssetCandidate, materialized_url: str | 
             "share_alike": item.share_alike,
             "prominent_branding": item.prominent_branding,
             "identifiable_person_warning": item.identifiable_person_warning,
+            **({"rights_receipt": receipt} if receipt else {}),
         },
         selection_evidence={"lexical_score": item.lexical_score, "visual_similarity": item.visual_similarity, "quality_score": item.quality_score, "final_score": item.final_score},
     )

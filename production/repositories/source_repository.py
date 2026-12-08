@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import psycopg
+from production.tenant_scope import current_scope, owns
 
 from production.contracts import (
     RightsState,
@@ -198,7 +199,7 @@ class DevelopmentSourceRepository(SourceRepositoryInterface):
         return None
 
     def list_all(self, limit: int = 50) -> List[SourceAssetRecord]:
-        return list(self._sources.values())[:limit]
+        return [s for s in self._sources.values() if owns(s.metadata_json.get('organization_id'))][:limit]
 
     def delete(self, source_id: str) -> bool:
         if source_id in self._sources:
@@ -245,6 +246,8 @@ class DevelopmentSceneRepository(SceneRepositoryInterface):
 
     def get_by_fingerprint(self, fingerprint: str) -> Optional[SourceSceneRecord]:
         for scn in self._scenes.values():
+            if current_scope() and not get_source_repository().get(scn.source_id):
+                continue
             if scn.fingerprint == fingerprint:
                 return scn
         return None
@@ -259,6 +262,8 @@ class DevelopmentSceneRepository(SceneRepositoryInterface):
     def list_candidates(self, filters: SceneSearchFilter, limit: int = 100) -> List[SourceSceneRecord]:
         candidates = []
         for scn in self._scenes.values():
+            if current_scope() and not get_source_repository().get(scn.source_id):
+                continue
             if filters.source_ids and scn.source_id not in filters.source_ids:
                 continue
             if scn.technical_quality_score < filters.min_technical_quality:
@@ -535,7 +540,11 @@ class PostgresSourceRepository(SourceRepositoryInterface):
     def list_all(self, limit: int = 50) -> List[SourceAssetRecord]:
         with self._get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT id FROM source_assets ORDER BY created_at DESC LIMIT %s", (limit,))
+                scope = current_scope()
+                if scope:
+                    cur.execute("SELECT id FROM source_assets WHERE metadata_json->>'organization_id' = %s ORDER BY created_at DESC LIMIT %s", (scope.organization_id, limit))
+                else:
+                    cur.execute("SELECT id FROM source_assets ORDER BY created_at DESC LIMIT %s", (limit,))
                 rows = cur.fetchall()
                 return [self.get(r[0]) for r in rows if r[0] is not None]
 
@@ -673,12 +682,24 @@ class PostgresSceneRepository(SceneRepositoryInterface):
     def list_candidates(self, filters: SceneSearchFilter, limit: int = 100) -> List[SourceSceneRecord]:
         with self._get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT id FROM source_scenes 
-                    WHERE technical_quality_score >= %s
-                    ORDER BY technical_quality_score DESC
-                    LIMIT %s
-                """, (filters.min_technical_quality, limit))
+                query = "SELECT id FROM source_scenes WHERE technical_quality_score >= %s"
+                params = [filters.min_technical_quality]
+                scope = current_scope()
+                if scope:
+                    query += " AND source_id IN (SELECT id FROM source_assets WHERE metadata_json->>'organization_id' = %s)"
+                    params.append(scope.organization_id)
+                if filters.source_ids:
+                    query += " AND source_id = ANY(%s)"
+                    params.append(filters.source_ids)
+                if filters.shot_type:
+                    query += " AND shot_type = %s"
+                    params.append(filters.shot_type)
+                if filters.duration_range:
+                    query += " AND duration_sec BETWEEN %s AND %s"
+                    params.extend(filters.duration_range)
+                query += " ORDER BY technical_quality_score DESC LIMIT %s"
+                params.append(limit)
+                cur.execute(query, tuple(params))
                 rows = cur.fetchall()
                 return [self.get(r[0]) for r in rows if r[0] is not None]
 
@@ -930,12 +951,18 @@ def set_repositories_mode(use_dev: bool = True) -> None:
 
 
 def get_source_repository() -> SourceRepositoryInterface:
-    return source_repository
+    return _scoped_sources
 
 
 def get_scene_repository() -> SceneRepositoryInterface:
-    return scene_repository
+    return _scoped_scenes
 
 
 def get_embedding_repository() -> EmbeddingRepositoryInterface:
-    return embedding_repository
+    return _scoped_embeddings
+
+
+from production.repositories.tenant_sources import ScopedSources, ScopedScenes, ScopedEmbeddings
+_scoped_sources = ScopedSources(lambda: source_repository)
+_scoped_scenes = ScopedScenes(lambda: scene_repository, _scoped_sources)
+_scoped_embeddings = ScopedEmbeddings(lambda: embedding_repository, _scoped_scenes)

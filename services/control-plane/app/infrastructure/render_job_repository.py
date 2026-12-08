@@ -140,6 +140,15 @@ class PostgresRenderJobRepository:
             select(RenderJob).where(RenderJob.id == _job_id(job_id))
             .with_for_update().execution_options(populate_existing=True)
         )
+        return self._require_owned_job(job, worker_id, attempt, allow_completed)
+
+    def read_owned_job(self, job_id: uuid.UUID | str, worker_id: str, attempt: int,
+                       *, allow_completed: bool = False) -> RenderJob:
+        job = self._session.get(RenderJob, _job_id(job_id), populate_existing=True)
+        return self._require_owned_job(job, worker_id, attempt, allow_completed)
+
+    @staticmethod
+    def _require_owned_job(job: RenderJob | None, worker_id: str, attempt: int, allow_completed: bool) -> RenderJob:
         if job is None or job.claimed_by_worker_id != worker_id or job.attempt != attempt:
             raise PermissionError("Job lease is not owned by this worker attempt")
         if allow_completed and job.status == "COMPLETED":
@@ -294,6 +303,12 @@ class PostgresRenderWorkerRepository:
 
     def list_active_workers(self, *, online_seconds: int | None = None) -> list[dict[str, Any]]:
         return [worker for worker in self.list_workers(online_seconds=online_seconds) if worker["status"] == "ONLINE"]
+
+    def count_online_workers(self) -> int:
+        cutoff = _now() - timedelta(seconds=worker_online_seconds())
+        return self._session.scalar(select(func.count()).select_from(RenderWorker).where(
+            RenderWorker.status == "ONLINE", RenderWorker.last_heartbeat_at > cutoff,
+        )) or 0
 
 
 def get_render_job_repository(session: Session) -> PostgresRenderJobRepository:

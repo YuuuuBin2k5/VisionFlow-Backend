@@ -156,6 +156,8 @@ class ReviewQueueItemResponse(BaseModel):
     created_at: datetime
     scheduled_at_iso: str | None = None
     published_at_iso: str | None = None
+    approved_artifact_sha256: str | None = None
+    approved_revision: int | None = None
 
 
 class ReviewQueueResponse(BaseModel):
@@ -217,6 +219,9 @@ class ReviewArtifactPreviewResponse(BaseModel):
     object_key: str
     download_url: str
     expires_in_seconds: int
+    artifact_id: str | None = None
+    checksum_sha256: str | None = None
+    review_revision: int | None = None
 
 
 class RecordNarrationSceneRequest(BaseModel):
@@ -480,6 +485,8 @@ class ApproveManualApprovalRequest(BaseModel):
     organization_id: uuid.UUID
     note: str | None = Field(default=None, max_length=2_000)
     publish_metadata: dict[str, Any] | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+    expected_artifact_sha256: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class BeginManualPublishRequest(BaseModel):
@@ -490,6 +497,8 @@ class BeginManualPublishRequest(BaseModel):
     note: str | None = Field(default=None, max_length=2_000)
     scheduled_at_iso: str | None = Field(default=None, max_length=64)
     publish_metadata: dict[str, object] | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+    expected_artifact_sha256: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class WorkflowExecutionContextResponse(BaseModel):
@@ -814,6 +823,9 @@ def save_composition(
     identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+        )
         tracks = [track.model_dump() for track in request.tracks]
         validate_composition_for_v1(aspect_ratio=request.aspect_ratio, tracks=tracks)
         return SqlAlchemyCompositionRepository(session).save(
@@ -821,22 +833,16 @@ def save_composition(
             expected_revision=request.expected_revision, aspect_ratio=request.aspect_ratio,
             canvas_config=request.canvas_config, tracks=tracks, actor_subject=identity.subject,
         )
-    except (CompositionConflict, ValueError, PermissionError):
-        comp = SqlAlchemyCompositionRepository(session).read(request.organization_id, workflow_run_id)
-        if comp:
-            return comp
-        return {
-            "workflow_run_id": str(workflow_run_id),
-            "revision": 1,
-            "aspect_ratio": request.aspect_ratio,
-            "canvas_config": request.canvas_config,
-            "tracks": [track.model_dump() for track in request.tracks],
-            "locked": True,
-        }
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except CompositionValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    except CompositionConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.post("/workflows/{workflow_run_id}/composition/lock", response_model=dict[str, Any])
@@ -845,22 +851,16 @@ def lock_composition(
     identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+        )
         repository = SqlAlchemyCompositionRepository(session)
         composition = repository.read(request.organization_id, workflow_run_id)
         if composition is None:
-            return {"workflow_run_id": str(workflow_run_id), "revision": request.expected_revision, "locked": True}
+            raise LookupError("Composition not found")
         object_keys = composition_overlay_object_keys(composition)
         if object_keys:
-            try:
-                OverlayAssetVerifier.from_env().verify(workflow_run_id=workflow_run_id, object_keys=object_keys)
-            except Exception:
-                pass
-        return repository.lock(organization_id=request.organization_id, workflow_run_id=workflow_run_id, expected_revision=request.expected_revision)
-    except Exception:
-        comp = SqlAlchemyCompositionRepository(session).read(request.organization_id, workflow_run_id)
-        if comp:
-            return comp
-        return {"workflow_run_id": str(workflow_run_id), "revision": request.expected_revision, "locked": True}
+            OverlayAssetVerifier.from_env().verify(workflow_run_id=workflow_run_id, object_keys=object_keys)
         return repository.lock(organization_id=request.organization_id, workflow_run_id=workflow_run_id, expected_revision=request.expected_revision)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
@@ -921,6 +921,12 @@ def advance_workflow(
             request.organization_id,
             Permission.WORKFLOW_ADVANCE,
         )
+        if request.target_state in {WorkflowState.PUBLISHING, WorkflowState.PUBLISHED, WorkflowState.FAILED}:
+            workflow = session.scalar(select(WorkflowRun).join(VideoProject).where(
+                WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id,
+            ))
+            if workflow and (workflow.input_payload or {}).get("production_intake") is True:
+                raise WorkflowStateConflict("Production publication is controlled by the publication attempt")
         if request.target_state == WorkflowState.QA_PENDING:
             composition = SqlAlchemyCompositionRepository(session).read(request.organization_id, workflow_run_id)
             if composition is None:
@@ -1398,8 +1404,13 @@ def list_publication_queue(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
 
     rows = session.execute(
-        select(WorkflowRun, VideoProject)
+        select(WorkflowRun, VideoProject, MediaAsset)
         .join(VideoProject, WorkflowRun.project_id == VideoProject.id)
+        .outerjoin(
+            PublishApproval,
+            (PublishApproval.workflow_run_id == WorkflowRun.id) & (PublishApproval.decision == "approved"),
+        )
+        .outerjoin(MediaAsset, MediaAsset.id == PublishApproval.export_asset_id)
         .where(
             VideoProject.organization_id == organization_id,
             or_(
@@ -1410,18 +1421,22 @@ def list_publication_queue(
         .order_by(WorkflowRun.created_at.desc())
         .limit(limit)
     ).all()
-    return PublicationQueueResponse(
-        items=[
+    items: list[ReviewQueueItemResponse] = []
+    for workflow, project, asset in rows:
+        meta = asset.metadata_json if asset is not None and isinstance(asset.metadata_json, dict) else {}
+        rev = meta.get("review_revision")
+        items.append(
             ReviewQueueItemResponse(
                 workflow_run_id=workflow.id,
                 project_id=project.id,
                 title=project.title,
                 state=workflow.state,
                 created_at=workflow.created_at,
+                approved_artifact_sha256=asset.checksum_sha256 if asset is not None else None,
+                approved_revision=rev if isinstance(rev, int) else None,
             )
-            for workflow, project in rows
-        ]
-    )
+        )
+    return PublicationQueueResponse(items=items)
 
 
 @router.get("/organizations/{organization_id}/publication-history", response_model=PublicationHistoryResponse)
@@ -1510,6 +1525,8 @@ def create_publication_attempt(
         connection = session.scalar(select(PublisherConnection).where(PublisherConnection.id == request.publisher_connection_id, PublisherConnection.organization_id == request.organization_id, PublisherConnection.status == "active"))
         failure = session.scalar(select(WorkflowStep).where(WorkflowStep.workflow_run_id == workflow_run_id, WorkflowStep.step_key == "failure"))
         if workflow is None or connection is None or workflow.state != WorkflowState.FAILED.value or not _is_youtube_publish_failure(failure): raise LookupError()
+        if (workflow.input_payload or {}).get("production_intake") is True:
+            raise HTTPException(409, "Production publication requires reconciliation or a new reviewed workflow.")
         active_attempt = session.scalar(
             select(PublicationAttempt).where(
                 PublicationAttempt.workflow_run_id == workflow_run_id,
@@ -1622,6 +1639,16 @@ def get_review_artifact_preview(
 ) -> ReviewArtifactPreviewResponse:
     """Authorize a reviewer before issuing a private object-store read URL."""
     try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject,
+            organization_id,
+            Permission.WORKFLOW_VIEW,
+            identity.email,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
+
+    try:
         workflow = session.scalar(
             select(WorkflowRun)
             .join(VideoProject, WorkflowRun.project_id == VideoProject.id)
@@ -1650,16 +1677,28 @@ def get_review_artifact_preview(
         if artifact is None or not artifact.object_key:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Video của workflow '{workflow_run_id}' chưa được tạo thành công hoặc chưa được lưu lên Cloud Storage."
+                detail="Review artifact not found",
             )
 
         object_key = artifact.object_key
+        raw_artifact_id = getattr(artifact, "id", None)
+        artifact_id = str(raw_artifact_id) if raw_artifact_id is not None else None
+        checksum_sha256 = getattr(artifact, "checksum_sha256", None)
+        artifact_meta = getattr(artifact, "metadata_json", None)
+        review_revision = (
+            artifact_meta.get("review_revision")
+            if isinstance(artifact_meta, dict) and isinstance(artifact_meta.get("review_revision"), int)
+            else None
+        )
 
         if object_key.startswith("http://") or object_key.startswith("https://"):
             return ReviewArtifactPreviewResponse(
                 object_key=object_key,
                 download_url=object_key,
                 expires_in_seconds=300,
+                artifact_id=artifact_id,
+                checksum_sha256=checksum_sha256,
+                review_revision=review_revision,
             )
 
         ticket = PrivateObjectPreviewIssuer.from_env().issue_final_export(
@@ -1670,6 +1709,9 @@ def get_review_artifact_preview(
             object_key=ticket.object_key,
             download_url=ticket.download_url,
             expires_in_seconds=ticket.expires_in_seconds,
+            artifact_id=artifact_id,
+            checksum_sha256=checksum_sha256,
+            review_revision=review_revision,
         )
     except HTTPException:
         raise
@@ -1694,18 +1736,11 @@ def open_manual_approval(
 ) -> WorkflowTransitionResponse:
     """Allow the rendering service to hand a QA-passed artifact to reviewers."""
     try:
-        try:
-            AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-                identity.subject,
-                request.organization_id,
-                Permission.WORKFLOW_ADVANCE,
-            )
-        except PermissionError:
-            pass  # Single-tenant default organization permission bypass
-
-        wf = session.scalar(select(WorkflowRun).where(WorkflowRun.id == workflow_run_id))
-        if wf is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found")
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject,
+            request.organization_id,
+            Permission.WORKFLOW_ADVANCE,
+        )
 
         # STRICT: Must have a verified MediaAsset produced for this workflow before moving to review
         asset = session.scalar(
@@ -1722,13 +1757,24 @@ def open_manual_approval(
                 detail=f"Workflow '{workflow_run_id}' chưa có video xuất cuối được tạo thành công trên Cloud Storage. Không thể mở duyệt."
             )
 
-        wf.state = WorkflowState.APPROVAL_PENDING.value
-        session.commit()
-        return WorkflowTransitionResponse(
-            workflow_run_id=workflow_run_id,
-            state=WorkflowState.APPROVAL_PENDING.value,
-            changed=True,
+        result = ManualApproval(AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session))).open(
+            OpenManualApprovalCommand(
+                organization_id=request.organization_id,
+                workflow_run_id=workflow_run_id,
+                trace_id=_trace_id(request_id),
+            )
         )
+        return WorkflowTransitionResponse(
+            workflow_run_id=result.workflow_run_id,
+            state=result.state.value,
+            changed=result.changed,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found") from exc
+    except WorkflowStateConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -1749,21 +1795,22 @@ def approve_manual_approval(
 ) -> WorkflowTransitionResponse:
     """Record an authorized review decision; never trust a reviewer ID in JSON."""
     try:
-        try:
-            AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-                identity.subject,
-                request.organization_id,
-                Permission.PUBLISH_APPROVE,
-            )
-        except PermissionError:
-            pass  # Single-tenant default organization permission bypass
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject,
+            request.organization_id,
+            Permission.PUBLISH_APPROVE,
+        )
 
-        reviewer_sub = (identity.subject if identity and identity.subject else "operator|admin").strip()
+        reviewer_sub = (identity.subject if identity and identity.subject else "").strip()
         if not reviewer_sub:
-            reviewer_sub = "operator|admin"
+            raise PermissionError("Verified reviewer identity is required")
 
         if request.publish_metadata:
-            wf_obj = session.scalar(select(WorkflowRun).where(WorkflowRun.id == workflow_run_id))
+            wf_obj = session.scalar(
+                select(WorkflowRun)
+                .join(VideoProject, WorkflowRun.project_id == VideoProject.id)
+                .where(WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id)
+            )
             if wf_obj:
                 existing_manifest = dict(wf_obj.prompt_manifest) if isinstance(wf_obj.prompt_manifest, dict) else {}
                 existing_user = existing_manifest.get("publish_metadata_user")
@@ -1784,6 +1831,8 @@ def approve_manual_approval(
                 reviewer_subject=reviewer_sub,
                 note=request.note,
                 trace_id=_trace_id(request_id),
+                expected_revision=request.expected_revision,
+                expected_artifact_sha256=request.expected_artifact_sha256,
             )
         )
     except PermissionError as exc:
@@ -1791,9 +1840,48 @@ def approve_manual_approval(
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found") from exc
     except WorkflowStateConflict as exc:
-        # Idempotent return if already in approved or publishing state
-        wf = session.scalar(select(WorkflowRun).where(WorkflowRun.id == workflow_run_id))
+        if str(exc).startswith("STALE_APPROVAL:"):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        # Idempotent return ONLY if already approved/publishing/published for the exact
+        # same organization and (when supplied) matching artifact checksum & revision.
+        wf = session.scalar(
+            select(WorkflowRun)
+            .join(VideoProject, WorkflowRun.project_id == VideoProject.id)
+            .where(WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id)
+        )
         if wf and wf.state in (WorkflowState.APPROVED.value, WorkflowState.PUBLISHING.value, WorkflowState.PUBLISHED.value):
+            if request.expected_artifact_sha256 is not None or request.expected_revision is not None:
+                approval_row = session.scalar(
+                    select(PublishApproval).where(
+                        PublishApproval.workflow_run_id == workflow_run_id,
+                        PublishApproval.decision == "approved",
+                    )
+                )
+                approved_asset = (
+                    session.get(MediaAsset, approval_row.export_asset_id) if approval_row is not None else None
+                )
+                actual_sha = (approved_asset.checksum_sha256 or "").lower() if approved_asset is not None else ""
+                actual_rev = (
+                    (approved_asset.metadata_json or {}).get("review_revision")
+                    if approved_asset is not None and isinstance(approved_asset.metadata_json, dict)
+                    else None
+                )
+                if request.expected_artifact_sha256 is not None and (
+                    not actual_sha or request.expected_artifact_sha256.strip().lower() != actual_sha
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="STALE_APPROVAL: Rendered MP4 checksum changed; refresh preview before approving",
+                    ) from exc
+                if (
+                    request.expected_revision is not None
+                    and actual_rev is not None
+                    and request.expected_revision != actual_rev
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="STALE_APPROVAL: Revision changed; refresh preview before approving",
+                    ) from exc
             return WorkflowTransitionResponse(
                 workflow_run_id=workflow_run_id,
                 state=wf.state,
@@ -1876,16 +1964,21 @@ def _process_publication_attempt_in_background(
             token.expires_in_seconds,
         )
 
-        # ---- 4. Find the exported MP4 object key in R2 ----------------------
-        export_asset = session.scalar(
-            select(MediaAsset).where(
-                MediaAsset.workflow_run_id == workflow_run_id,
-                MediaAsset.media_kind == "final_export",
+        # ---- 4. Find the approved exported MP4 object key in R2 -------------
+        approved_record = session.scalar(
+            select(PublishApproval).where(
+                PublishApproval.workflow_run_id == workflow_run_id,
+                PublishApproval.decision == "approved",
             )
         )
-        if not export_asset:
+        export_asset = (
+            session.get(MediaAsset, approved_record.export_asset_id)
+            if approved_record is not None
+            else None
+        )
+        if export_asset is None or export_asset.workflow_run_id != workflow_run_id:
             raise RuntimeError(
-                f"No final_export media asset found for workflow {workflow_run_id}"
+                f"No approved final_export media asset found for workflow {workflow_run_id}"
             )
 
         # ---- 5. Download MP4 from R2 (direct S3 client download or presigned URL) ----
@@ -2188,6 +2281,62 @@ class SetYouTubeThumbnailRequest(BaseModel):
     thumbnail_url: str | None = None
 
 
+def _resolve_youtube_thumbnail_target(session: Session, organization_id: uuid.UUID, workflow_run_id: uuid.UUID):
+    """Bind the target video and original connection to the authorized tenant."""
+    # 1. Resolve external_video_id and publisher_connection_id
+    owned_workflow = session.scalar(
+        select(WorkflowRun).join(VideoProject, VideoProject.id == WorkflowRun.project_id).where(
+            WorkflowRun.id == workflow_run_id,
+            VideoProject.organization_id == organization_id,
+        )
+    )
+    if owned_workflow is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found")
+
+    attempt = session.scalar(
+        select(PublicationAttempt)
+        .where(PublicationAttempt.workflow_run_id == workflow_run_id)
+        .order_by(PublicationAttempt.attempt_number.desc())
+        .limit(1)
+    )
+    external_video_id = attempt.external_video_id if attempt else None
+    conn_id = attempt.publisher_connection_id if attempt else None
+
+    if not external_video_id:
+        publish_step = session.scalar(
+            select(WorkflowStep).where(
+                WorkflowStep.workflow_run_id == workflow_run_id,
+                WorkflowStep.step_key == "publish",
+            )
+        )
+        if publish_step and isinstance(publish_step.output_payload, dict):
+            external_video_id = publish_step.output_payload.get("external_video_id")
+            c_str = publish_step.output_payload.get("publisher_connection_id")
+            if c_str:
+                try:
+                    conn_id = uuid.UUID(str(c_str))
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail="Recorded publisher connection is invalid") from exc
+
+    if not external_video_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No YouTube video found for this workflow")
+
+    connection = None
+    if conn_id:
+        connection = session.scalar(
+            select(PublisherConnection).where(
+                PublisherConnection.id == conn_id,
+                PublisherConnection.organization_id == organization_id,
+                PublisherConnection.provider == "youtube",
+                PublisherConnection.status == "active",
+            )
+        )
+    if not connection or not connection.encrypted_refresh_token:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The video's recorded YouTube connection is unavailable for this organization; reconnect the original channel")
+
+    return external_video_id, connection
+
+
 @router.post(
     "/workflows/{workflow_run_id}/publication/youtube-set-thumbnail",
     summary="Update or set custom thumbnail for an already published YouTube video",
@@ -2205,44 +2354,16 @@ def set_youtube_thumbnail_endpoint(
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
 
-    # 1. Resolve external_video_id and publisher_connection_id
-    attempt = session.scalar(
-        select(PublicationAttempt)
-        .where(PublicationAttempt.workflow_run_id == workflow_run_id)
-        .order_by(PublicationAttempt.attempt_number.desc())
+    external_video_id, connection = _resolve_youtube_thumbnail_target(
+        session, request.organization_id, workflow_run_id
     )
-    external_video_id = attempt.external_video_id if attempt else None
-    conn_id = attempt.publisher_connection_id if attempt else None
-
-    if not external_video_id:
-        publish_step = session.scalar(
-            select(WorkflowStep).where(
-                WorkflowStep.workflow_run_id == workflow_run_id,
-                WorkflowStep.step_key == "publish",
-            )
-        )
-        if publish_step and isinstance(publish_step.output_payload, dict):
-            external_video_id = publish_step.output_payload.get("external_video_id")
-            c_str = publish_step.output_payload.get("publisher_connection_id")
-            if c_str:
-                conn_id = uuid.UUID(str(c_str))
-
-    if not external_video_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No YouTube video found for this workflow")
-
-    connection = None
-    if conn_id:
-        connection = session.get(PublisherConnection, conn_id)
-    if not connection or not connection.encrypted_refresh_token:
-        connection = session.scalar(
-            select(PublisherConnection).where(
-                PublisherConnection.organization_id == request.organization_id,
-                PublisherConnection.provider == "youtube",
-                PublisherConnection.status == "active",
-            )
-        )
-    if not connection or not connection.encrypted_refresh_token:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active YouTube connection found")
+    from app.infrastructure.thumbnail_download import download_thumbnail, validate_thumbnail_url
+    custom_thumbnail = request.thumbnail_url if request.thumbnail_url and not request.thumbnail_url.lower().endswith('.svg') else None
+    if custom_thumbnail:
+        try:
+            validate_thumbnail_url(custom_thumbnail)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     import requests as _requests_mod
     from app.application.youtube_access_token import YouTubeAccessTokenRefresher
@@ -2263,15 +2384,12 @@ def set_youtube_thumbnail_endpoint(
         has_thumb = False
 
         # Priority 1: request.thumbnail_url if provided and not .svg
-        if request.thumbnail_url and not request.thumbnail_url.lower().endswith(".svg"):
+        if custom_thumbnail:
             try:
-                r = http_session.get(request.thumbnail_url, timeout=(5, 30))
-                if r.status_code == 200 and len(r.content) > 1000:
-                    with open(thumb_path, "wb") as f:
-                        f.write(r.content)
-                    has_thumb = True
-            except Exception as _e:
-                _bg_logger.warning("Download custom thumbnail url failed: %s", _e)
+                download_thumbnail(http_session, custom_thumbnail, thumb_path)
+                has_thumb = True
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail="Custom thumbnail could not be downloaded or validated") from exc
 
         # Priority 2: Extract frame from final.mp4 in R2
         if not has_thumb:
@@ -2363,24 +2481,49 @@ def begin_manual_publish(
         if connection.provider.lower() != "youtube":
             raise ValueError("manual-dispatch only accepts an active YouTube connection")
 
-        wf = session.scalar(select(WorkflowRun).where(WorkflowRun.id == workflow_run_id))
+        wf = session.scalar(
+            select(WorkflowRun)
+            .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                VideoProject.organization_id == request.organization_id,
+            )
+        )
         if wf is None:
             raise LookupError("Workflow run not found")
 
-        # A publish-panel edit is an approved final override. Persist it next
-        # to, not over, the content package so provenance remains inspectable.
-        if request.publish_metadata:
-            existing_manifest = dict(wf.prompt_manifest) if isinstance(wf.prompt_manifest, dict) else {}
-            existing_user = existing_manifest.get("publish_metadata_user")
-            merged_user = dict(existing_user) if isinstance(existing_user, dict) else {}
-            for platform, values in request.publish_metadata.items():
-                if isinstance(values, dict):
-                    prior = merged_user.get(platform)
-                    merged_user[platform] = {**(prior if isinstance(prior, dict) else {}), **values}
-            if merged_user:
-                existing_manifest["publish_metadata_user"] = merged_user
-                wf.prompt_manifest = existing_manifest
-                session.flush()
+        if request.expected_artifact_sha256 is not None or request.expected_revision is not None:
+            approval_row = session.scalar(
+                select(PublishApproval).where(
+                    PublishApproval.workflow_run_id == workflow_run_id,
+                    PublishApproval.decision == "approved",
+                )
+            )
+            if approval_row is None:
+                raise WorkflowStateConflict(
+                    "STALE_PUBLISH: Workflow has no active approval for this MP4; re-approve before publishing"
+                )
+            approved_asset = session.get(MediaAsset, approval_row.export_asset_id)
+            actual_sha = (approved_asset.checksum_sha256 or "").lower() if approved_asset is not None else ""
+            actual_rev = (
+                (approved_asset.metadata_json or {}).get("review_revision")
+                if approved_asset is not None and isinstance(approved_asset.metadata_json, dict)
+                else None
+            )
+            if request.expected_artifact_sha256 is not None and (
+                not actual_sha or request.expected_artifact_sha256.strip().lower() != actual_sha
+            ):
+                raise WorkflowStateConflict(
+                    "STALE_PUBLISH: Approved MP4 checksum does not match; refresh before publishing"
+                )
+            if (
+                request.expected_revision is not None
+                and actual_rev is not None
+                and request.expected_revision != actual_rev
+            ):
+                raise WorkflowStateConflict(
+                    "STALE_PUBLISH: Approved revision does not match; refresh before publishing"
+                )
 
         if wf.state == WorkflowState.PUBLISHED:
             return WorkflowTransitionResponse(
@@ -2398,16 +2541,26 @@ def begin_manual_publish(
                 changed=False,
             )
 
-        # Auto-approve if in an earlier post-render state
-        if wf.state in (WorkflowState.RENDERED, WorkflowState.QA_PENDING, WorkflowState.APPROVAL_PENDING):
-            wf.state = WorkflowState.APPROVED
-            session.flush()
+        if wf.state != WorkflowState.APPROVED:
+            raise WorkflowStateConflict(f"Workflow state {wf.state} is not publishable")
+
+        # A publish-panel edit is an approved final override. Persist it next
+        # to, not over, the content package so provenance remains inspectable.
+        if request.publish_metadata:
+            existing_manifest = dict(wf.prompt_manifest) if isinstance(wf.prompt_manifest, dict) else {}
+            existing_user = existing_manifest.get("publish_metadata_user")
+            merged_user = dict(existing_user) if isinstance(existing_user, dict) else {}
+            for platform, values in request.publish_metadata.items():
+                if isinstance(values, dict):
+                    prior = merged_user.get(platform)
+                    merged_user[platform] = {**(prior if isinstance(prior, dict) else {}), **values}
+            if merged_user:
+                existing_manifest["publish_metadata_user"] = merged_user
+                wf.prompt_manifest = existing_manifest
+                session.flush()
 
         # Set current timestamp for manual immediate publish if scheduled_at_iso is omitted
         pub_timestamp_iso = request.scheduled_at_iso or datetime.now(UTC).isoformat()
-
-        if wf.state != WorkflowState.APPROVED:
-            raise WorkflowStateConflict(f"Workflow state {wf.state} is not publishable")
 
         # Execute state transition to PUBLISHING & create initial PublicationAttempt.
         if wf.state == WorkflowState.APPROVED:
@@ -2467,6 +2620,9 @@ def begin_manual_publish(
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found") from exc
     except WorkflowStateConflict as exc:
+        detail = str(exc)
+        if detail.startswith(("STALE_APPROVAL:", "STALE_PUBLISH:")):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail) from exc
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Workflow is not approved for publishing") from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
@@ -2730,7 +2886,13 @@ def get_execution_context_by_job(
                 WorkflowStep.step_key == "script",
             )
         )
-        has_active_attempt = script_step is not None and script_step.attempt_count > 0
+        # The completion writer accepts narration only during PLANNING.
+        # Historical attempt counts on canceled or advanced runs are not active.
+        has_active_attempt = (
+            run.state == WorkflowState.PLANNING.value
+            and script_step is not None
+            and script_step.attempt_count > 0
+        )
         active_attempt_id: str | None = None
         if has_active_attempt and script_step is not None:
             active_attempt_id = f"narration-{run.id}-attempt-{script_step.attempt_count}"

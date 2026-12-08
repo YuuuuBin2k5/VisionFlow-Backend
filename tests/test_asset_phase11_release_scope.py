@@ -34,3 +34,15 @@ def test_phase11_accepts_all_release_prefixes():
         "tests/test_asset_phase11_release_scope.py",
     ], staged=True)
     assert result["status"] == "PASS"
+
+
+def test_phase11_accepts_local_benchmark_runtime_files():
+    result = classify([
+        "deploy/asset-benchmark/Dockerfile",
+        "deploy/asset-benchmark/compose.yaml",
+        "deploy/asset-benchmark/run-benchmark.sh",
+        "scripts/materialize_asset_benchmark_secrets.py",
+        "scripts/run_asset_benchmark_local.ps1",
+    ], staged=False)
+
+    assert result["status"] == "PASS"

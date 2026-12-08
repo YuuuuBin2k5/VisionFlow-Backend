@@ -20,6 +20,7 @@ from app.infrastructure.database import get_session
 from app.infrastructure.membership_repository import SqlAlchemyOrganizationMembershipRepository
 from app.infrastructure.models import ProviderCredential, ProviderCredentialAuditEvent
 from app.routers.auth import require_identity
+from production.credential_resolver import clear_credential_cache
 
 router = APIRouter(tags=["provider-credentials"])
 
@@ -149,6 +150,7 @@ def create_provider_credential(organization_id: uuid.UUID, request: CreateProvid
         session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Provider credential label already exists") from exc
     session.refresh(record)
+    clear_credential_cache(record.provider, str(organization_id))
     return _response(record)
 
 
@@ -172,6 +174,7 @@ def update_provider_credential(organization_id: uuid.UUID, credential_id: uuid.U
         session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Provider credential label already exists") from exc
     session.refresh(record)
+    clear_credential_cache(record.provider, str(organization_id))
     return _response(record)
 
 
@@ -191,6 +194,7 @@ def reorder_provider_credentials(organization_id: uuid.UUID, request: ReorderPro
         by_id[credential_id].priority = priority
     _audit(session, organization_id=organization_id, credential_id=None, actor=identity.subject, event_type="provider_credential.reordered", metadata={"provider": provider, "count": len(records)})
     session.commit()
+    clear_credential_cache(provider, str(organization_id))
     return [_response(by_id[credential_id]) for credential_id in request.credential_ids]
 
 
@@ -203,6 +207,7 @@ def delete_provider_credential(organization_id: uuid.UUID, credential_id: uuid.U
     _audit(session, organization_id=organization_id, credential_id=record.id, actor=identity.subject, event_type="provider_credential.deleted", metadata={"provider": record.provider, "label": record.label})
     session.delete(record)
     session.commit()
+    clear_credential_cache(record.provider, str(organization_id))
 
 
 @router.get("/organizations/{organization_id}/provider-credentials/{provider}/resolve", response_model=list[ResolvedProviderCredentialResponse])

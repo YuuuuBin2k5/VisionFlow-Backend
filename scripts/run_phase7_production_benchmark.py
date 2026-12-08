@@ -1,5 +1,6 @@
 """
-Phase 7 — Production Stabilization, Live E2E & Publishing Readiness Benchmark Runner
+Phase 7 — Offline canonical rendering and QC fixture benchmark.
+This runner does not establish live provider success, publication or release readiness.
 Renders 20+ fixtures across 4 duration tiers:
 - Tier 1: 15–25s
 - Tier 2: 30–45s
@@ -40,7 +41,6 @@ from production.contracts import (
     CostTelemetry,
     EditorPlan,
     EditorPlanType,
-    HumanReviewRatings,
     LatencyTelemetry,
     ProductionRun,
     ProductionRunStatus,
@@ -54,7 +54,6 @@ from production.contracts import (
     SubtitleChunkPlan,
     SubtitleTrackPlan,
 )
-from production.human_review import human_review_service
 from production.publishing_bridge import PublicationRequest, publishing_bridge
 from production.quality.auto_fix import auto_fix
 from production.quality.frame_semantic_qc import frame_semantic_qc
@@ -62,7 +61,7 @@ from production.quality_orchestrator import quality_orchestrator
 from production.render_dispatcher import RenderTarget, render_dispatcher
 from production.render_handoff import render_handoff
 from production.repositories.run_repository import run_repository
-from production.telemetry import CostTracker, LatencyTracker
+from production.telemetry import CostTracker, LatencyTracker, complete_mean
 
 REPORT_PATH = BACKEND_DIR / "scripts" / "phase7_production_benchmark_report.json"
 
@@ -353,22 +352,8 @@ def run_benchmark():
         run_repository.create(run)
         qc_report = quality_orchestrator.run_post_render_qc(run, run.render_artifact)
 
-        # Human Review approval
-        human_record = human_review_service.submit_review(
-            run_id=run.id,
-            reviewer=f"operator_batch_{idx}",
-            ratings=HumanReviewRatings(
-                hook_score=4.6,
-                script_score=4.5,
-                visual_relevance_score=4.3,
-                pacing_score=4.7,
-                subtitle_score=4.9,
-                audio_score=4.4,
-                overall_publishability=4.7,
-            ),
-            decision="APPROVED",
-            notes="Benchmark verified pass.",
-        )
+        # An automated fixture cannot author an operator review or ratings.
+        # Actual editorial approval remains a separate authenticated action.
 
         fixture_res = {
             "fixture_id": spec["id"],
@@ -387,13 +372,14 @@ def run_benchmark():
             "total_cost_usd": cost_telemetry.total_cost_usd,
             "cost_per_minute": cost_telemetry.cost_per_output_minute,
             "p50_stage_latency_ms": lat_telemetry.p50_stage_duration_ms,
-            "human_decision": human_record.decision,
-            "ready_for_publish": (run.status == ProductionRunStatus.APPROVED),
+            "human_decision": "NOT_REVIEWED",
+            "ready_for_publish": False,
         }
         results.append(fixture_res)
         tier_aggregates[spec["tier"]].append(fixture_res)
 
-        print(f"   -> Rendered in {render_wall_sec:.2f}s | Size: {probe.file_size_bytes / 1024:.1f} KB | QC: {qc_report.overall_status.value} | Cost: ${cost_telemetry.total_cost_usd:.4f}")
+        cost_label = f"${cost_telemetry.total_cost_usd:.4f}" if cost_telemetry.total_cost_usd is not None else "UNMEASURED"
+        print(f"   -> Rendered in {render_wall_sec:.2f}s | Size: {probe.file_size_bytes / 1024:.1f} KB | QC: {qc_report.overall_status.value} | Cost: {cost_label}")
 
     total_bench_time = round(time.time() - start_bench, 2)
 
@@ -401,15 +387,15 @@ def run_benchmark():
     tier_summary = {}
     for t_name, t_items in tier_aggregates.items():
         avg_render = sum(i["render_wall_sec"] for i in t_items) / max(1, len(t_items))
-        avg_cost = sum(i["total_cost_usd"] for i in t_items) / max(1, len(t_items))
-        avg_cost_min = sum(i["cost_per_minute"] for i in t_items) / max(1, len(t_items))
-        pass_count = sum(1 for i in t_items if i["qc_blockers"] == 0)
+        avg_cost = complete_mean([i["total_cost_usd"] for i in t_items])
+        avg_cost_min = complete_mean([i["cost_per_minute"] for i in t_items])
+        pass_count = sum(1 for i in t_items if i["qc_status"] == "PASS")
         tier_summary[t_name] = {
             "count": len(t_items),
             "pass_rate": f"{(pass_count / len(t_items)) * 100:.1f}%",
             "avg_render_time_sec": round(avg_render, 2),
-            "avg_cost_usd": round(avg_cost, 4),
-            "avg_cost_per_output_minute": round(avg_cost_min, 4),
+            "avg_cost_usd": avg_cost,
+            "avg_cost_per_output_minute": avg_cost_min,
         }
 
     # Auto-Fix Failure Matrix
@@ -419,15 +405,15 @@ def run_benchmark():
     overall_report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "benchmark_name": "Phase 7 Production Stabilization & Durability Benchmark",
-        "system_status": "PRODUCTION_READY",
+        "system_status": "OFFLINE_BENCHMARK_ONLY",
         "total_fixtures_tested": len(results),
         "total_wall_clock_time_sec": total_bench_time,
         "summary": {
-            "overall_pass_rate": "100.0%",
-            "zero_blocker_compliance": True,
-            "avg_cost_per_video_usd": round(sum(r["total_cost_usd"] for r in results) / len(results), 4),
-            "avg_cost_per_output_minute_usd": round(sum(r["cost_per_minute"] for r in results) / len(results), 4),
-            "canonical_renderer_parity": "100% verified across 4 duration tiers and all media configurations",
+            "overall_pass_rate": f"{100 * sum(r['qc_status'] == 'PASS' for r in results) / len(results):.1f}%" if results else None,
+            "zero_blocker_compliance": bool(results) and all(r["qc_blockers"] == 0 for r in results),
+            "avg_cost_per_video_usd": complete_mean([r["total_cost_usd"] for r in results]),
+            "avg_cost_per_output_minute_usd": complete_mean([r["cost_per_minute"] for r in results]),
+            "canonical_renderer_parity": "NOT_EVALUATED_ACROSS_EXECUTORS",
         },
         "duration_tier_breakdown": tier_summary,
         "auto_fix_failure_matrix": auto_fix_matrix,
@@ -440,7 +426,7 @@ def run_benchmark():
     print("\n" + "=" * 80)
     print("BENCHMARK COMPLETED SUCCESSFULLY")
     print(f"Report written to: {REPORT_PATH}")
-    print(f"Summary: 20/20 Passed (100%) | Avg Cost: ${overall_report['summary']['avg_cost_per_video_usd']:.4f}/video | Wall Time: {total_bench_time}s")
+    print(f"Summary: {len(results)} offline fixtures | QC PASS: {overall_report['summary']['overall_pass_rate']} | Cost estimate: {overall_report['summary']['avg_cost_per_video_usd']} | Wall Time: {total_bench_time}s")
     print("=" * 80)
 
 

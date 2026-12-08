@@ -6,6 +6,7 @@ V1 is intentionally optimized for **vertical short-form video**. Long-form is an
 
 > Production deployment guidance: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 > Security policy: [docs/SECURITY.md](docs/SECURITY.md).
+> Cloud API with a Windows render worker: [docs/LOCAL_RENDER_WORKER.md](docs/LOCAL_RENDER_WORKER.md).
 
 ## What operators can do today
 
@@ -117,7 +118,16 @@ cd ..\VisionFlow_Bakend
 powershell -ExecutionPolicy Bypass -File scripts/security-scan.ps1
 ```
 
-Run Alembic migrations deliberately against the target PostgreSQL environment before deploying a new Control Plane revision. The current creative-session migration head is `0016_creative_sessions`.
+Run Alembic migrations deliberately against the target PostgreSQL environment before deploying a new Control Plane revision. `0016_creative_sessions` introduced creative sessions; later revisions add worker and automation tables, so apply the current Alembic head rather than stopping at `0016`.
+
+## Local rendering with the deployed API
+
+The Windows render worker can connect outbound to the deployed Control Plane and
+claim durable render jobs without a local PostgreSQL instance or database
+tunnel. Configure the backend worker credentials, remote render target and
+object storage first, then use `scripts/start_local_render_stack.ps1` on the
+operator machine. The setup and `-Check` procedure are documented in
+[docs/LOCAL_RENDER_WORKER.md](docs/LOCAL_RENDER_WORKER.md).
 
 ## Configuration boundaries
 

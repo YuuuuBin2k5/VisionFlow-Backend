@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func, text
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -17,6 +17,80 @@ class Timestamped:
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class ChannelProductionSchedule(Timestamped, Base):
+    """An organization's daily brief schedule for one editorial profile."""
+
+    __tablename__ = "channel_production_schedules"
+    __table_args__ = (Index("ix_channel_production_schedule_due", "next_run_at",
+                            postgresql_where=text("next_run_at IS NOT NULL")),)
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    local_time: Mapped[str] = mapped_column(String(5), nullable=False)
+    editorial_direction: Mapped[str] = mapped_column(Text, nullable=False)
+    profile_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(512), nullable=False)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_slot_date: Mapped[str | None] = mapped_column(String(10))
+    last_workflow_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("workflow_runs.id", ondelete="SET NULL"))
+    attention_code: Mapped[str | None] = mapped_column(String(64))
+    publication_policy: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class ProviderSpendPolicy(Timestamped, Base):
+    __tablename__ = 'provider_spend_policies'
+    __table_args__ = (CheckConstraint('limit_micro_usd >= 0 AND held_micro_usd >= 0 AND estimated_spend_micro_usd >= 0 AND active_reservations >= 0', name='ck_provider_spend_nonnegative'),)
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('organizations.id'), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    enabled: Mapped[bool] = mapped_column(nullable=False, default=False)
+    limit_micro_usd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    held_micro_usd: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    estimated_spend_micro_usd: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    active_reservations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_inflight: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    model_allowances: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(512), nullable=False)
+
+
+class ProviderSpendReservation(Timestamped, Base):
+    __tablename__ = 'provider_spend_reservations'
+    __table_args__ = (
+        ForeignKeyConstraint(['organization_id', 'provider'], ['provider_spend_policies.organization_id', 'provider_spend_policies.provider']),
+        UniqueConstraint('organization_id', 'call_key', name='uq_provider_spend_call'),
+        Index('ix_provider_spend_org_state', 'organization_id', 'state'),
+        CheckConstraint('reserved_micro_usd > 0', name='ck_provider_reservation_positive'),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    call_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    model_requested: Mapped[str] = mapped_column(String(160), nullable=False)
+    operation: Mapped[str] = mapped_column(String(32), nullable=False)
+    policy_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    allowance_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reserved_micro_usd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    estimated_micro_usd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    state: Mapped[str] = mapped_column(String(40), nullable=False, default='RESERVED')
+    reason: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    execution: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    usage_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    reconciled_by: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    reconciliation_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ProviderSpendAudit(Base):
+    __tablename__ = 'provider_spend_audit'
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('organizations.id'), nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(512), nullable=False)
+    action: Mapped[str] = mapped_column(String(48), nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class RenderWorker(Timestamped, Base):

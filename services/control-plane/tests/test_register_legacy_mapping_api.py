@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker, Session
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
@@ -57,36 +58,31 @@ def _base_env(pem_bytes: bytes, db_url: str) -> dict[str, str]:
 
 
 class LegacyJobMappingApiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        from alembic.config import Config
-        from alembic import command as alembic_command
-
-        cls.db_url = "postgresql+psycopg://postgres:postgres@localhost:5433/visionflow_test"
-        cls.pem = _make_rsa_key()
-        cls.env = _base_env(cls.pem, cls.db_url)
-
-        cls.engine = create_engine(cls.db_url)
-        cls.SessionFactory = sessionmaker(bind=cls.engine)
-
-        # Run Alembic migrations programmatically
-        alembic_cfg = Config(str(SERVICE_ROOT / "alembic.ini"))
-        alembic_cfg.set_main_option("sqlalchemy.url", cls.db_url)
-
-        with cls.engine.connect() as conn:
-            conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE;"))
-            conn.execute(text("CREATE SCHEMA public;"))
-            conn.commit()
-
-        alembic_command.upgrade(alembic_cfg, "head")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.engine.dispose()
-
     def setUp(self) -> None:
+        self.db_url = os.getenv("VISIONFLOW_TEST_POSTGRES_URL")
+        if not self.db_url:
+            self.skipTest("Set VISIONFLOW_TEST_POSTGRES_URL to a dedicated localhost test database")
+        parsed = make_url(self.db_url)
+        if parsed.get_backend_name() != "postgresql" or parsed.host not in {"127.0.0.1", "localhost", "::1"}:
+            self.fail("Legacy mapping tests require an explicit localhost PostgreSQL test URL")
+        self.pem = _make_rsa_key()
+        self.env = _base_env(self.pem, self.db_url)
+        schema = "vf_legacy_mapping_test_" + uuid.uuid4().hex
+        raw_engine = create_engine(self.db_url, connect_args={"connect_timeout": 5})
+        self.addCleanup(raw_engine.dispose)
+        with raw_engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+
+        def drop_test_schema():
+            with raw_engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+        self.addCleanup(drop_test_schema)
+        self.engine = raw_engine.execution_options(schema_translate_map={None: schema})
+        Organization.metadata.create_all(self.engine)
+        self.SessionFactory = sessionmaker(bind=self.engine)
         self.session = self.SessionFactory()
-        self._clear_tables()
+        self.addCleanup(self.session.close)
 
         self.org_id = uuid.uuid4()
         self.organization = Organization(
@@ -131,21 +127,6 @@ class LegacyJobMappingApiTests(unittest.TestCase):
         )
         self.session.add(self.run)
         self.session.commit()
-
-    def tearDown(self) -> None:
-        self.session.close()
-
-    def _clear_tables(self) -> None:
-        with self.engine.connect() as conn:
-            conn.execute(
-                text(
-                    "TRUNCATE TABLE workflow_audit_events, command_receipts, outbox_events, "
-                    "workflow_steps, creative_scenes, creative_document_versions, "
-                    "creative_documents, workflow_runs, video_projects, organization_memberships, "
-                    "users, organizations CASCADE;"
-                )
-            )
-            conn.commit()
 
     def _sign_token(self, subject: str, scopes: list[str] | None = None) -> str:
         with patch.dict(os.environ, self.env, clear=True):
@@ -259,6 +240,50 @@ class LegacyJobMappingApiTests(unittest.TestCase):
             self.assertEqual(str(self.run.id), data["workflow_run_id"])
             self.assertEqual("mysql-job-12345", data["legacy_job_id"])
             self.assertFalse(data["registered"])
+
+    def test_receipt_from_different_operation_is_not_a_mapping_replay(self) -> None:
+        token = self._sign_token("service|visionflow-legacy-intake", ["workflow:legacy-mapping:register"])
+        client = self._app_client()
+        payload = {
+            "organization_id": str(self.org_id),
+            "legacy_source": "agentbot.orchestrator.v1",
+            "legacy_job_id": "mysql-job-12345",
+        }
+        key = "idempotency-key-mapping-other-operation"
+        headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": key}
+        with patch.dict(os.environ, self.env, clear=True):
+            result = client.post(self._url(self.run.id), json=payload, headers=headers)
+            self.assertEqual(201, result.status_code, msg=result.text)
+        # Model a durable receipt from a different operation with otherwise identical fields.
+        # The operation discriminator must be checked independently of the payload fingerprint.
+        with self.SessionFactory.begin() as db:
+            receipt = db.scalar(select(CommandReceipt).where(CommandReceipt.idempotency_key == key))
+            receipt.operation_type = "request_legacy_job"
+        with patch.dict(os.environ, self.env, clear=True):
+            result = client.post(self._url(self.run.id), json=payload, headers=headers)
+        self.assertEqual(409, result.status_code, msg=result.text)
+
+    def test_replay_receipt_payload_cannot_redirect_mapping(self) -> None:
+        token = self._sign_token("service|visionflow-legacy-intake", ["workflow:legacy-mapping:register"])
+        client = self._app_client()
+        payload = {"organization_id": str(self.org_id), "legacy_source": "agentbot.orchestrator.v1", "legacy_job_id": "mysql-job-payload"}
+        headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": "mapping-corrupt-payload-test"}
+        with patch.dict(os.environ, self.env, clear=True):
+            first = client.post(self._url(self.run.id), json=payload, headers=headers)
+        self.assertEqual(201, first.status_code, first.text)
+        for corrupted in ({"workflow_run_id": str(uuid.uuid4()), "legacy_job_id": payload["legacy_job_id"]},
+                          {"workflow_run_id": str(self.run.id), "legacy_job_id": "another-job"},
+                          {}, None):
+            with self.subTest(payload=corrupted):
+                with self.SessionFactory() as db:
+                    receipt = db.scalar(select(CommandReceipt).where(CommandReceipt.idempotency_key == headers["Idempotency-Key"]))
+                    receipt.result_payload = corrupted
+                    db.commit()
+                with patch.dict(os.environ, self.env, clear=True):
+                    replay = client.post(self._url(self.run.id), json=payload, headers=headers)
+                self.assertEqual(409, replay.status_code, replay.text)
+                with self.SessionFactory() as db:
+                    self.assertEqual(payload["legacy_job_id"], db.get(WorkflowRun, self.run.id).legacy_job_id)
 
     def test_idempotency_key_conflict_different_mapping(self) -> None:
         token = self._sign_token("service|visionflow-legacy-intake", ["workflow:legacy-mapping:register"])

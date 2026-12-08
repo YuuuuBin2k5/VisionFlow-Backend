@@ -23,6 +23,7 @@ from production.contracts import (
 from production.quality.auto_fix import auto_fix
 from production.quality.editorial_qc import editorial_qc
 from production.quality.frame_semantic_qc import frame_semantic_qc
+from production.quality.render_observations import observe_rendered_scenes
 from production.quality.semantic_qc import semantic_qc
 from production.quality.technical_qc import technical_qc
 from production.render_handoff import render_handoff
@@ -49,6 +50,7 @@ class QualityOrchestrator:
         artifact: RenderArtifact,
         attempt: int = 1,
         allow_auto_render: bool = True,
+        defer_narration_review: bool = False,
     ) -> QualityReport:
         """
         Executes all active evaluators, verifies blocker gates, and updates run state.
@@ -68,25 +70,65 @@ class QualityOrchestrator:
             fact_pack=run.fact_pack,
         )
 
-        # 2b. Final Frame Semantic QC & Empty Canvas Detection (Phase 7)
+        # Pixel checks are distinct from semantic inspection. Missing evidence
+        # must never inherit the metadata evaluator's PASS status.
+        frame_details = {"status": "NOT_EVALUATED", "sampled": 0, "expected": 0}
+        observations = None
+        visual_review = None
+        narration_review = None
         try:
-            if artifact.internal_file_path and run.editor_plan:
-                video_path = Path(artifact.internal_file_path)
-                if video_path.exists() and video_path.is_file():
-                    frame_report = self.frame_evaluator.evaluate(video_path, run.editor_plan)
-                    if not frame_report.is_pass:
-                        for reason in frame_report.rejection_reasons:
-                            if reason not in visual_axis.blockers:
-                                visual_axis.blockers.append(reason)
-                        visual_axis.status = QualityStatus.FAIL
-                        if visual_axis.score is not None:
-                            visual_axis.score = min(visual_axis.score, 0.4)
-                    visual_axis.evidence.append(
-                        f"Frame QC: {frame_report.total_frames_sampled} frames sampled, "
-                        f"{frame_report.empty_canvas_violations} empty canvas violations."
-                    )
-        except Exception as f_err:
-            logger.warning("Frame semantic QC encountered error: %s", f_err)
+            if not artifact.internal_file_path or not run.editor_plan:
+                raise ValueError("Frame QC requires a local artifact and editor plan")
+            video_path = Path(artifact.internal_file_path)
+            if not video_path.is_file():
+                raise ValueError("Frame QC artifact is unavailable")
+            frame_report = self.frame_evaluator.evaluate(video_path, run.editor_plan)
+            frame_details = {
+                "status": "PASS" if frame_report.is_pass else "FAIL",
+                "sampled": frame_report.total_frames_sampled,
+                "expected": frame_report.expected_frames,
+                "semantic_status": frame_report.semantic_status.value,
+            }
+            if not frame_report.is_pass:
+                visual_axis.blockers.extend(frame_report.rejection_reasons)
+                if not frame_report.rejection_reasons:
+                    visual_axis.blockers.append("FRAME_QC_FAILED: frame checks did not pass.")
+                visual_axis.status = QualityStatus.FAIL
+                visual_axis.score = None
+            else:
+                visual_axis.status = QualityStatus.FAIL if visual_axis.blockers else frame_report.semantic_status
+                visual_axis.score = None
+                visual_axis.warnings.append("VISUAL_REVIEW_REQUIRED: Frame semantics have not been evaluated.")
+            visual_axis.evidence.append(
+                f"Pixel QC sampled {frame_report.total_frames_sampled}/{frame_report.expected_frames} frames."
+            )
+        except Exception:
+            frame_details["status"] = "ERROR"
+            visual_axis.status = QualityStatus.FAIL if visual_axis.blockers else QualityStatus.NOT_EVALUATED
+            visual_axis.score = None
+            visual_axis.warnings.append("FRAME_QC_UNAVAILABLE: Frame inspection requires review.")
+        else:
+            if run.request.overrides.get("editorial_schedule") and artifact.checksum_sha256:
+                try:
+                    observations = observe_rendered_scenes(video_path, run, artifact, frame_report, self.frame_evaluator.ffmpeg_bin)
+                except Exception as exc:
+                    logger.warning("Rendered scene observations unavailable (%s)", type(exc).__name__)
+                if observations is not None and frame_report.is_pass:
+                    from production.quality.render_semantic_review import inspect_rendered_visuals
+
+                    try:
+                        visual_review = inspect_rendered_visuals(run, artifact, observations, frame_report)
+                    except Exception as exc:
+                        logger.warning("Rendered visual assessment unavailable (%s)", type(exc).__name__)
+                        visual_review = {"status": "NOT_EVALUATED", "reason": "ASSESSMENT_UNAVAILABLE"}
+                if observations is not None and not defer_narration_review:
+                    from production.quality.narration_alignment import inspect_narration
+
+                    try:
+                        narration_review = inspect_narration(video_path, run, artifact, observations)
+                    except Exception as exc:
+                        logger.warning("Narration alignment unavailable (%s)", type(exc).__name__)
+                        narration_review = {"status": "NOT_EVALUATED", "reason": "LOCAL_TRANSCRIPTION_UNAVAILABLE"}
 
         # 3. Editorial QC
         edit_axis = self.editorial_evaluator.evaluate(artifact, run.editor_plan)
@@ -96,6 +138,16 @@ class QualityOrchestrator:
 
         # 5. Story Axis (Evaluated from Phase 3 StoryPlan)
         story_axis = self._evaluate_story_axis(run)
+        if observations is not None:
+            with_audio = sum(scene["audio_coverage"] >= 0.95 for scene in observations["scenes"])
+            story_axis.evidence.append(
+                f"Measured audio coverage in {with_audio}/{len(observations['scenes'])} planned scene windows."
+            )
+            for scene in observations["scenes"]:
+                if scene["audio_coverage"] >= 0.95 and scene["audible_fraction"] == 0:
+                    edit_axis.warnings.append(f"SCENE_AUDIO_SILENT: Scene {scene['scene_index']} is silent in the render.")
+            if edit_axis.warnings and edit_axis.status == QualityStatus.PASS:
+                edit_axis.status = QualityStatus.WARN
 
         # Compile 6-axis map
         axes: Dict[str, QualityAxisReport] = {
@@ -113,20 +165,27 @@ class QualityOrchestrator:
         evaluated_axes_names: List[str] = []
 
         scores: List[float] = []
+        incomplete_axes = []
         for ax_name, ax_rep in axes.items():
-            if ax_rep.status != QualityStatus.NOT_EVALUATED:
+            all_blockers.extend(ax_rep.blockers)
+            all_warnings.extend(ax_rep.warnings)
+            if ax_rep.status in (QualityStatus.NOT_EVALUATED, QualityStatus.PENDING):
+                incomplete_axes.append(ax_name)
+            else:
                 evaluated_axes_names.append(ax_name)
-                all_blockers.extend(ax_rep.blockers)
-                all_warnings.extend(ax_rep.warnings)
+                if ax_rep.status == QualityStatus.FAIL and not ax_rep.blockers:
+                    all_blockers.append(f"QC_AXIS_FAILED: {ax_name}")
                 if ax_rep.score is not None:
                     scores.append(ax_rep.score)
 
         # Composite score calculation (Section 15, 16)
-        composite_score = round(sum(scores) / max(1, len(scores)), 3) if scores else None
+        composite_score = round(sum(scores) / len(scores), 3) if scores and not incomplete_axes else None
 
         # Determine overall status: Composite score CANNOT override blocker
         if all_blockers:
             overall_status = QualityStatus.FAIL
+        elif incomplete_axes:
+            overall_status = QualityStatus.NOT_EVALUATED
         elif all_warnings:
             overall_status = QualityStatus.WARN
         else:
@@ -155,8 +214,13 @@ class QualityOrchestrator:
             axes=axes,
             warnings=all_warnings,
             blockers=all_blockers,
-            evaluator_disclaimer="All active Phase 6 evaluators executed (Technical, Visual, Content/Fact, Edit, Rights, Story).",
+            evaluator_disclaimer="Structural and technical checks only; unevaluated axes require review. Scores do not predict engagement.",
             details={
+                "incomplete_axes": incomplete_axes,
+                "frame_qc": frame_details,
+                **({"render_observations": observations} if observations is not None else {}),
+                **({"render_visual_review": visual_review} if visual_review is not None else {}),
+                **({"narration_alignment": narration_review} if narration_review is not None else {}),
                 "attempt": attempt,
                 "duration_seconds": artifact.duration_seconds,
                 "file_size_bytes": artifact.file_size_bytes,
@@ -173,17 +237,17 @@ class QualityOrchestrator:
         if run.first_pass_qc_pass is None and attempt == 1:
             run.first_pass_qc_pass = (
                 overall_status in (QualityStatus.PASS, QualityStatus.WARN)
-                and len(all_blockers) == 0
+                and len(all_blockers) == 0 and not incomplete_axes
             )
 
         # Decision & State Transition (Section 20, 21)
-        if overall_status in (QualityStatus.PASS, QualityStatus.WARN) and len(all_blockers) == 0:
+        if overall_status in (QualityStatus.PASS, QualityStatus.WARN) and len(all_blockers) == 0 and not incomplete_axes:
             run.status = ProductionRunStatus.READY
             logger.info("Quality Orchestrator: Run %s passed all gates -> READY", run.id)
             return report
 
         # Auto-Fix Evaluation
-        if allow_auto_render and self.auto_fix_engine.can_auto_fix(report, attempt):
+        if all_blockers and allow_auto_render and self.auto_fix_engine.can_auto_fix(report, attempt):
             run.status = ProductionRunStatus.QC_RETRY
             logger.info("Quality Orchestrator: Attempting auto-fix (attempt %d) for run %s", attempt, run.id)
             ok, fix_desc, affected_stages = self.auto_fix_engine.attempt_auto_fix(run, report, attempt)
@@ -217,28 +281,37 @@ class QualityOrchestrator:
         return report
 
     def _evaluate_rights_axis(self, run: ProductionRun) -> QualityAxisReport:
-        evidence = ["Rights Clearance: Verified approved stock and permissible assets."]
+        if run.resolved_assets and run.resolved_assets.rights_blocker_count > 0:
+            return QualityAxisReport(
+                status=QualityStatus.FAIL,
+                score=0.0,
+                blockers=[f"Asset resolution reported {run.resolved_assets.rights_blocker_count} rights blocker(s)."],
+            )
+        if not run.resolved_assets or not run.resolved_assets.resolutions:
+            return QualityAxisReport(
+                status=QualityStatus.NOT_EVALUATED,
+                warnings=["RIGHTS_REVIEW_REQUIRED: No resolved asset evidence available."],
+            )
+        evidence = ["Rights status checked against recorded asset metadata; not an independent license audit."]
         blockers = []
-        if run.resolved_assets:
-            if getattr(run.resolved_assets, "rights_blocker_count", 0) > 0:
-                blockers.append(f"Asset resolution reported {run.resolved_assets.rights_blocker_count} rights blocker(s).")
-            selected = getattr(run.resolved_assets, "selected_assets", None)
-            if selected is None and hasattr(run.resolved_assets, "resolutions"):
-                selected = [r.selected_candidate for r in run.resolved_assets.resolutions if getattr(r, "selected_candidate", None)]
-            for ast in (selected or []):
-                r_state = getattr(ast, "rights_state", "APPROVED_STOCK")
-                r_str = getattr(r_state, "value", str(r_state)).upper()
-                if any(k in r_str for k in ("BLOCKED", "REJECTED", "DMCA_RISK")):
-                    blockers.append(f"Asset '{getattr(ast, 'asset_id', 'unknown')}' has blocked rights status: {r_state}")
+        incomplete = False
+        selected = run.resolved_assets.selected_assets
+        for asset in selected:
+            rights = asset.rights_state.value
+            if rights in {"BLOCKED", "RESTRICTED"}:
+                blockers.append(f"Asset '{asset.asset_id}' has blocked rights status: {rights}")
+            elif rights not in {"OWNED", "LICENSED_COMMERCIAL", "PERMISSION_COMMERCIAL", "APPROVED_STOCK"}:
+                incomplete = True
+        incomplete = incomplete or len(selected) != len(run.resolved_assets.resolutions)
 
-        status = QualityStatus.FAIL if blockers else QualityStatus.PASS
-        score = 0.0 if blockers else 1.0
+        status = QualityStatus.FAIL if blockers else QualityStatus.NOT_EVALUATED if incomplete else QualityStatus.PASS
+        score = 0.0 if blockers else None if incomplete else 1.0
         return QualityAxisReport(
             status=status,
             score=score,
             evidence=evidence,
             blockers=blockers,
-            warnings=[],
+            warnings=["RIGHTS_REVIEW_REQUIRED: Selected asset rights are incomplete."] if incomplete else [],
         )
 
     def _evaluate_story_axis(self, run: ProductionRun) -> QualityAxisReport:
@@ -247,11 +320,11 @@ class QualityOrchestrator:
 
         evidence = [f"Story Archetype: {run.story_plan.archetype.value} with {len(run.story_plan.beats)} narrative beats."]
         return QualityAxisReport(
-            status=QualityStatus.PASS,
-            score=0.95,
+            status=QualityStatus.NOT_EVALUATED,
+            score=None,
             evidence=evidence,
             blockers=[],
-            warnings=[],
+            warnings=["STORY_REVIEW_REQUIRED: Plan structure does not establish editorial quality."],
         )
 
 

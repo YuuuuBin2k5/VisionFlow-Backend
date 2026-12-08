@@ -73,6 +73,33 @@ class PublicationAttemptExecutorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "currently leased"):
                 main.execute_publication_attempt("attempt-1", "org-1")
 
+    def test_reconciliation_owned_attempt_does_not_upload_again(self) -> None:
+        session = Mock()
+        session.post.return_value = Response(409, {"detail": {"code": "PUBLICATION_ATTEMPT_RECONCILING"}})
+        with patch.dict(os.environ, self.environment, clear=True), patch(
+            "main.requests.Session", return_value=session,
+        ), patch("main._service_token", return_value="service-token"), patch("main._upload_manifest") as upload:
+            self.assertIsNone(main.execute_publication_attempt("attempt-1", "org-1"))
+        upload.assert_not_called()
+
+    def test_completion_already_persisted_for_reconciliation_does_not_retry_delivery(self) -> None:
+        session = Mock()
+        manifest = {"publisher_connection_id": "connection-1", "lease_token": "lease-token-1",
+                    "requires_upload_session_receipt": True}
+        for code in ("YOUTUBE_PUBLICATION_UNVERIFIED", "PUBLICATION_ATTEMPT_LEASE_INVALID"):
+            with self.subTest(code=code), patch.dict(os.environ, self.environment, clear=True), patch(
+                "main.requests.Session", return_value=session,
+            ), patch("main._service_token", return_value="service-token"), patch(
+                "main._upload_manifest", return_value=("video-1", "https://www.youtube.com/watch?v=video-1"),
+            ) as upload:
+                session.post.side_effect = [Response(200, manifest), Response(409, {"detail": {"code": code}})]
+                if code == "YOUTUBE_PUBLICATION_UNVERIFIED":
+                    self.assertIsNone(main.execute_publication_attempt("attempt-1", "org-1"))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "HTTP 409"):
+                        main.execute_publication_attempt("attempt-1", "org-1")
+                upload.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

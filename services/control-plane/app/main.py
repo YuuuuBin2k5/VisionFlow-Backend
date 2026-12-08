@@ -2,8 +2,16 @@ import asyncio
 import logging
 import os
 import uuid
+import sys
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+# Monorepo entrypoint: establish shared production/worker imports before any
+# router imports them. The former fallback ran after automation imports failed.
+backend_root = Path(__file__).resolve().parents[3]
+if str(backend_root) not in sys.path:
+    sys.path.insert(0, str(backend_root))
+
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -65,19 +73,14 @@ app.include_router(analytics.router, prefix=settings.api_prefix)
 app.include_router(voices.router, prefix=settings.api_prefix)
 app.include_router(automation_batches.router, prefix=settings.api_prefix)
 
-try:
-    from production.production_controller import router as production_router, auto_production_router
-    app.include_router(production_router, prefix=settings.api_prefix)
-    app.include_router(auto_production_router, prefix=settings.api_prefix)
-except ImportError:
-    import sys
-    from pathlib import Path
-    backend_root = Path(__file__).resolve().parents[3]
-    if str(backend_root) not in sys.path:
-        sys.path.insert(0, str(backend_root))
-    from production.production_controller import router as production_router, auto_production_router
-    app.include_router(production_router, prefix=settings.api_prefix)
-    app.include_router(auto_production_router, prefix=settings.api_prefix)
+from app.production_access import require_production_access
+from app.routers import channel_production_schedules, provider_budgets
+app.include_router(provider_budgets.router, prefix=settings.api_prefix)
+app.include_router(channel_production_schedules.router, prefix=settings.api_prefix)
+
+from production.production_controller import router as production_router, auto_production_router
+app.include_router(production_router, prefix=settings.api_prefix, dependencies=[Depends(require_production_access)])
+app.include_router(auto_production_router, prefix=settings.api_prefix, dependencies=[Depends(require_production_access)])
 
 
 from worker.voice_system.contracts import VoiceError
@@ -236,10 +239,44 @@ async def _resume_automation_batches() -> None:
     app.state.automation_publication_task = asyncio.create_task(
         automation_batches.run_automation_publication_dispatcher()
     )
+    from app.application.production_intake import durable_production_enabled
+    from app.application.render_narration import run_render_narration_worker
+    app.state.render_narration_task = asyncio.create_task(run_render_narration_worker())
+    if durable_production_enabled():
+        from app.application.channel_production_schedule import run_channel_production_scheduler
+        from app.application.production_dispatch import run_production_dispatcher
+        app.state.channel_production_task = asyncio.create_task(run_channel_production_scheduler())
+        app.state.production_dispatch_task = asyncio.create_task(run_production_dispatcher())
+        app.state.publication_reconciliation_task = asyncio.create_task(_reconcile_production_publications())
+
+
+async def _reconcile_production_publications() -> None:
+    from sqlalchemy.orm import Session
+    from app.infrastructure.database import get_engine
+    from production.blocking import run_blocking
+
+    def check():
+        with Session(get_engine()) as session:
+            integrations.reconcile_one_production_publication(session)
+
+    while True:
+        try:
+            await run_blocking(check)
+        except Exception as exc:
+            logger.warning("Production publication reconciliation failed (%s)", type(exc).__name__)
+        await asyncio.sleep(15)
 
 
 @app.on_event("shutdown")
 async def _stop_automation_publication_dispatcher() -> None:
+    tasks = [
+        task for name in ("production_dispatch_task", "publication_reconciliation_task", "channel_production_task",
+                          "render_narration_task")
+        if (task := getattr(app.state, name, None)) is not None
+    ]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     task = getattr(app.state, "automation_publication_task", None)
     if task is None:
         return

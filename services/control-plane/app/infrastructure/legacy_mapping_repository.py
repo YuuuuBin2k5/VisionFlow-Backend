@@ -74,16 +74,20 @@ class SqlAlchemyLegacyMappingRepository:
             .with_for_update()
         )
         if receipt:
+            payload = receipt.result_payload
             if (
-                receipt.organization_id == command.organization_id
+                receipt.operation_type == "register_legacy_job_mapping"
+                and receipt.organization_id == command.organization_id
                 and receipt.workflow_run_id == command.workflow_run_id
                 and receipt.request_fingerprint == fingerprint
+                and isinstance(payload, dict)
+                and payload.get("workflow_run_id") == str(command.workflow_run_id)
+                and payload.get("legacy_job_id") == command.legacy_job_id
             ):
                 self._session.rollback()
-                payload = receipt.result_payload
                 return LegacyJobMappingResult(
-                    workflow_run_id=uuid.UUID(payload["workflow_run_id"]),
-                    legacy_job_id=payload["legacy_job_id"],
+                    workflow_run_id=command.workflow_run_id,
+                    legacy_job_id=command.legacy_job_id,
                     registered=False,
                 )
             else:

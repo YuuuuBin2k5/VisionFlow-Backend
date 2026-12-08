@@ -7,6 +7,7 @@ computes P50/P95 stage latencies, and logs config-driven model provider routing.
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 import time
 from datetime import datetime, timezone
@@ -22,16 +23,18 @@ from production.contracts import (
 logger = logging.getLogger("visionflow.production.telemetry")
 
 
-# Standard reference pricing (USD)
-PRICING_TABLE = {
+def complete_mean(values):
+    if not values or any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) for v in values):
+        return None
+    return round(sum(values) / len(values), 4)
+
+
+# Legacy reference estimates retained for historical tests/reports only.
+# Runtime authorization uses versioned operator-configured spend allowances.
+HISTORICAL_TEXT_RATES = {
     "gemini-1.5-flash": {"prompt_1k": 0.000075, "completion_1k": 0.0003},
     "gemini-1.5-pro": {"prompt_1k": 0.00125, "completion_1k": 0.005},
     "gpt-4o": {"prompt_1k": 0.005, "completion_1k": 0.015},
-    "text-embedding-004": {"per_1k": 0.000025},
-    "edge_tts": {"per_char": 0.000000},  # Free
-    "azure_tts": {"per_char": 0.000016},
-    "pexels_stock": {"per_request": 0.000},  # Free API tier
-    "cpu_render": {"per_second": 0.000015},
 }
 
 
@@ -54,8 +57,11 @@ class CostTracker:
         fallback_used: bool = False,
         fallback_reason: Optional[str] = None,
     ) -> ProviderRoutingRecord:
-        rates = PRICING_TABLE.get(model, PRICING_TABLE["gemini-1.5-flash"])
-        cost = (prompt_tokens / 1000.0 * rates["prompt_1k"]) + (completion_tokens / 1000.0 * rates["completion_1k"])
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in (prompt_tokens, completion_tokens)):
+            raise ValueError('Measured nonnegative token counts are required')
+        rates = HISTORICAL_TEXT_RATES.get(model)
+        cost = ((prompt_tokens * rates['prompt_1k'] + completion_tokens * rates['completion_1k']) / 1000.0
+                if rates and 'prompt_1k' in rates and 'completion_1k' in rates else None)
         rec = ProviderRoutingRecord(
             stage=stage,
             provider=provider,
@@ -63,7 +69,8 @@ class CostTracker:
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
             latency_ms=latency_ms,
-            cost_usd=round(cost, 6),
+            cost_usd=round(cost, 6) if cost is not None else None,
+            cost_basis='HISTORICAL_REFERENCE_ESTIMATE' if cost is not None else 'UNPRICED',
         )
         self._records.append(rec)
         return rec
@@ -75,29 +82,16 @@ class CostTracker:
         tts_chars: int = 0,
         stock_requests: int = 0,
     ) -> CostTelemetry:
-        llm_cost = sum(r.cost_usd for r in self._records if "gemini" in r.model or "gpt" in r.model)
-        vlm_cost = sum(r.cost_usd for r in self._records if "vision" in r.stage or "vlm" in r.stage)
-        embed_cost = sum(r.cost_usd for r in self._records if "embedding" in r.stage)
-        tts_cost = tts_chars * PRICING_TABLE["azure_tts"]["per_char"]
-        render_cost = render_seconds * PRICING_TABLE["cpu_render"]["per_second"]
-        total = llm_cost + vlm_cost + embed_cost + tts_cost + render_cost
-
-        video_mins = max(0.1, video_duration_seconds / 60.0)
-        cost_per_min = total / video_mins
-
+        known = [r.cost_usd for r in self._records if r.cost_usd is not None]
+        # Recorded LLM reference estimates do not cover voice, licenses,
+        # storage, render hardware or every provider call in a whole video.
         return CostTelemetry(
-            total_cost_usd=round(total, 4),
-            cost_per_video=round(total, 4),
-            cost_per_output_minute=round(cost_per_min, 4),
-            llm_cost_usd=round(llm_cost, 4),
-            vlm_cost_usd=round(vlm_cost, 4),
-            embedding_cost_usd=round(embed_cost, 4),
-            tts_cost_usd=round(tts_cost, 4),
-            stock_api_cost_usd=0.0,
-            render_compute_seconds=round(render_seconds, 2),
-            tts_characters=tts_chars,
-            stock_assets_requested=stock_requests,
-            records=list(self._records),
+            accounting_basis='PARTIAL_REFERENCE_ESTIMATE' if known else 'UNMEASURED',
+            known_cost_estimate_usd=round(sum(known), 6) if known else None,
+            priced_call_count=len(known), recorded_call_count=len(self._records),
+            llm_cost_usd=round(sum(known), 6) if known and len(known) == len(self._records) else None,
+            render_compute_seconds=round(render_seconds, 2), tts_characters=tts_chars,
+            stock_assets_requested=stock_requests, records=list(self._records),
         )
 
 
