@@ -41,38 +41,19 @@ def try_key(key_str):
     except Exception as e:
         return None
 
-# Try various keys found across .env files or scripts
-candidate_keys = [
-    os.getenv("VISIONFLOW_PUBLISHER_TOKEN_ENCRYPTION_KEY", ""),
-    os.getenv("APP_SECRET_ENCRYPTION_KEY", ""),
-    "7c82c3c7ef23758b9ea79dfa58f4a3e3c66baea5c704f47bb920b7efcfce38b4",
-    "visionflow_default_publisher_token_encryption_secret_key_32bytes",
-    "secret",
-    "visionflow",
-    "antigravity",
+# Check configured encryption environment variables only (no hardcoded fallback keys or .env scraping)
+candidate_env_vars = [
+    ("VISIONFLOW_PUBLISHER_TOKEN_ENCRYPTION_KEY", os.getenv("VISIONFLOW_PUBLISHER_TOKEN_ENCRYPTION_KEY", "")),
+    ("APP_SECRET_ENCRYPTION_KEY", os.getenv("APP_SECRET_ENCRYPTION_KEY", "")),
 ]
 
-# Search in all .env files in repo
-import glob
-for env_file in glob.glob("**/.env*", recursive=True):
-    try:
-        with open(env_file, encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if "=" in line:
-                    val = line.split("=", 1)[1].strip().strip("'\"")
-                    if val:
-                        candidate_keys.append(val)
-    except Exception:
-        pass
-
 found = False
-for k in set(candidate_keys):
-    res = try_key(k)
+for env_name, key_value in candidate_env_vars:
+    res = try_key(key_value)
     if res:
-        print(f"SUCCESS! Decrypted with key: '{k}'")
-        print(f"Decrypted token: {res[:20]}...")
+        print(f"MATCH: {env_name}")
         found = True
         break
 
 if not found:
-    print("Could not decrypt with any tested key!")
+    print("Could not decrypt with configured environment keys.")

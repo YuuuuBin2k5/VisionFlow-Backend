@@ -37,8 +37,6 @@ class PublisherTokenCipher:
         candidate_keys = [
             os.getenv("VISIONFLOW_PUBLISHER_TOKEN_ENCRYPTION_KEY", ""),
             os.getenv("APP_SECRET_ENCRYPTION_KEY", ""),
-            "7c82c3c7ef23758b9ea79dfa58f4a3e3c66baea5c704f47bb920b7efcfce38b4",
-            "visionflow_default_publisher_token_encryption_secret_key_32bytes",
         ]
         fernets: list[Fernet] = []
         for raw in candidate_keys:
@@ -63,8 +61,8 @@ class PublisherTokenCipher:
 
     def decrypt(self, ciphertext: str) -> str:
         text = ciphertext.strip()
-        if text.startswith("1//") or text.startswith("ya29."):
-            return text
+        if not text:
+            raise ValueError("publisher refresh token cannot be decrypted")
 
         all_fernets = [self._primary] + self._fallbacks
         for fernet in all_fernets:
@@ -72,8 +70,5 @@ class PublisherTokenCipher:
                 return fernet.decrypt(text.encode("ascii")).decode("utf-8")
             except (InvalidToken, UnicodeDecodeError, Exception):
                 continue
-
-        if text.startswith("1//"):
-            return text
 
         raise ValueError("publisher refresh token cannot be decrypted")

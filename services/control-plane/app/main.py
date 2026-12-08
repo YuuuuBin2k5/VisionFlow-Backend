@@ -50,22 +50,62 @@ logger = logging.getLogger(__name__)
 settings = Settings.from_env()
 app = FastAPI(title="VisionFlow Control Plane", version="0.1.0")
 
-default_origins = [
+_DEFAULT_CORS_ORIGINS = [
     "https://vision-flow-console.vercel.app",
     "http://localhost:3000",
     "http://localhost:5173",
     "http://localhost:8000",
 ]
-env_origins = [origin.strip().rstrip("/") for origin in os.getenv("VISIONFLOW_WEB_ORIGINS", "").split(",") if origin.strip()]
-origins = list(set(default_origins + env_origins))
+def _is_allowed_cors_origin(raw_origin: str) -> bool:
+    from urllib.parse import urlsplit
+
+    candidate = raw_origin.strip().rstrip("/")
+    if not candidate or candidate == "*":
+        return False
+    parsed = urlsplit(candidate)
+    if parsed.query or parsed.fragment or parsed.username or parsed.password or not parsed.netloc:
+        return False
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    return False
+
+
+def build_cors_config() -> dict[str, object]:
+    """Build strict explicit-origin CORS settings; never use wildcard *.vercel.app with credentials."""
+    env_origins = [
+        origin.strip().rstrip("/")
+        for origin in os.getenv("VISIONFLOW_WEB_ORIGINS", "").split(",")
+        if _is_allowed_cors_origin(origin)
+    ]
+    allowed = list(dict.fromkeys(_DEFAULT_CORS_ORIGINS + env_origins))
+    explicit_regex = os.getenv("VISIONFLOW_WEB_ORIGIN_REGEX", "").strip() or None
+    return {
+        "allow_origins": allowed,
+        "allow_origin_regex": explicit_regex,
+        "allow_credentials": True,
+        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        "allow_headers": [
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Idempotency-Key",
+            "X-Request-ID",
+            "X-Organization-ID",
+            "X-Worker-Token",
+            "X-Worker-ID",
+        ],
+    }
+origins = build_cors_config()["allow_origins"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
-    allow_origin_regex=r"https://.*\.vercel\.app",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    **build_cors_config(),
+
+
+
+
 )
 
 app.include_router(system.router, prefix=settings.api_prefix)

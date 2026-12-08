@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from app.core.config import ConfigurationError
 
@@ -28,29 +29,28 @@ class TikTokPublisherSettings:
         redirect_uri = (
             os.getenv("VISIONFLOW_TIKTOK_REDIRECT_URI", "").strip()
             or os.getenv("TIKTOK_REDIRECT_URI", "").strip()
-            or "http://localhost:8000/integrations/tiktok/oauth/callback"
         )
         oauth_state_key = (
             os.getenv("VISIONFLOW_TIKTOK_OAUTH_STATE_KEY", "").strip()
             or os.getenv("TIKTOK_OAUTH_STATE_KEY", "").strip()
-            or os.getenv("VISIONFLOW_YOUTUBE_OAUTH_STATE_KEY", "").strip()
-            or "c2VjdXJlX3Rpa3Rva19zdGF0ZV9rZXlfZm9yX3Zpc2lvbmZsb3dfb2F1dGhfMjAyNg=="
         )
 
         if not client_key:
-            # Fallback placeholder for development / sandbox if not set
-            client_key = "aw_placeholder_key"
+            raise ConfigurationError("VISIONFLOW_TIKTOK_CLIENT_KEY or TIKTOK_CLIENT_KEY is required")
         if not client_secret:
-            client_secret = "placeholder_secret"
+            raise ConfigurationError("VISIONFLOW_TIKTOK_CLIENT_SECRET or TIKTOK_CLIENT_SECRET is required")
 
-        if not redirect_uri.startswith("https://") and not redirect_uri.startswith("http://"):
-            redirect_uri = "https://" + redirect_uri
+        parsed_redirect = urlsplit(redirect_uri)
+        if parsed_redirect.scheme != "https" or not parsed_redirect.netloc:
+            raise ConfigurationError("VISIONFLOW_TIKTOK_REDIRECT_URI must use HTTPS")
 
+        if not oauth_state_key:
+            raise ConfigurationError("VISIONFLOW_TIKTOK_OAUTH_STATE_KEY is required")
         try:
             key = base64.urlsafe_b64decode(oauth_state_key + "===")
         except Exception as exc:
             raise ConfigurationError("VISIONFLOW_TIKTOK_OAUTH_STATE_KEY must be base64url") from exc
-        if len(key) < 16:
-            raise ConfigurationError("VISIONFLOW_TIKTOK_OAUTH_STATE_KEY must decode to at least 16 bytes")
+        if len(key) < 32:
+            raise ConfigurationError("VISIONFLOW_TIKTOK_OAUTH_STATE_KEY must decode to at least 32 bytes")
 
         return cls(client_key, client_secret, redirect_uri, key)

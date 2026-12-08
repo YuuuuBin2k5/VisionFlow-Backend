@@ -355,19 +355,38 @@ UPLOADS_DIR = Path(os.getenv("VISIONFLOW_UPLOADS_DIR", ".uploaded_sources")).res
 
 
 async def _handle_upload_source(file: UploadFile = File(...)) -> Dict[str, Any]:
-    """Store a browser-selected source and return a USER-provenance descriptor."""
+    """Store a browser-selected source with bounded streaming and return a USER-provenance descriptor."""
     filename = Path(file.filename or "source").name
     suffix = Path(filename).suffix.lower()
     if suffix not in {".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a", ".jpg", ".jpeg", ".png"}:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unsupported source file type")
-    payload = await file.read()
-    if not payload:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Uploaded source is empty")
+    max_bytes = max(1024, int(os.getenv("VISIONFLOW_MAX_SOURCE_UPLOAD_BYTES", str(250 * 1024 * 1024))))
     uploads_dir = upload_root() if current_scope() else UPLOADS_DIR
     uploads_dir.mkdir(parents=True, exist_ok=True)
     source_id = f"src_{uuid.uuid4().hex[:12]}"
     target = uploads_dir / f"{source_id}{suffix}"
-    target.write_bytes(payload)
+    total_bytes = 0
+    too_large = False
+    try:
+        with open(target, "wb") as handle:
+            while chunk := await file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    too_large = True
+                    break
+                handle.write(chunk)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    if too_large:
+        target.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
+            detail="Uploaded source exceeds maximum allowed size",
+        )
+    if total_bytes == 0:
+        target.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Uploaded source is empty")
     return {"source_id": source_id, "kind": "video", "file_ref": str(target), "rights_state": "UNKNOWN", "provenance": "USER", "filename": filename}
 
 

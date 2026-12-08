@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from app.core.config import ConfigurationError
 
@@ -19,7 +20,6 @@ class YouTubePublisherSettings:
         client_id = (
             os.getenv("VISIONFLOW_YOUTUBE_CLIENT_ID", "").strip()
             or os.getenv("YOUTUBE_CLIENT_ID", "").strip()
-            or "588528806328-2upfhdkr6bocp3q2ettncg92oeog84id.apps.googleusercontent.com"
         )
         client_secret = (
             os.getenv("VISIONFLOW_YOUTUBE_CLIENT_SECRET", "").strip()
@@ -28,17 +28,21 @@ class YouTubePublisherSettings:
         redirect_uri = (
             os.getenv("VISIONFLOW_YOUTUBE_REDIRECT_URI", "").strip()
             or os.getenv("YOUTUBE_REDIRECT_URI", "").strip()
-            or "https://visionflow-control-plane-free.onrender.com/oauth2callback"
         )
         oauth_state_key = (
             os.getenv("VISIONFLOW_YOUTUBE_OAUTH_STATE_KEY", "").strip()
             or os.getenv("YOUTUBE_OAUTH_STATE_KEY", "").strip()
         )
 
+        if not client_id:
+            raise ConfigurationError("VISIONFLOW_YOUTUBE_CLIENT_ID is required")
         if not client_secret:
             raise ConfigurationError("VISIONFLOW_YOUTUBE_CLIENT_SECRET or YOUTUBE_CLIENT_SECRET is required")
-        if not redirect_uri.startswith("https://") and not redirect_uri.startswith("http://"):
-            redirect_uri = "https://" + redirect_uri
+        parsed_redirect = urlsplit(redirect_uri)
+        if parsed_redirect.scheme != "https" or not parsed_redirect.netloc:
+            raise ConfigurationError("VISIONFLOW_YOUTUBE_REDIRECT_URI must use HTTPS")
+        if not oauth_state_key:
+            raise ConfigurationError("VISIONFLOW_YOUTUBE_OAUTH_STATE_KEY is required")
         try:
             key = base64.urlsafe_b64decode(oauth_state_key + "===")
         except Exception as exc:
