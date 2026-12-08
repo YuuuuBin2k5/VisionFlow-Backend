@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hmac
+import logging
+import re
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -16,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.application.advance_workflow import AdvanceWorkflow, AdvanceWorkflowCommand, WorkflowStateConflict
 from app.application.authorize_organization import AuthorizeOrganization
+from app.application.begin_manual_publish import BeginManualPublish, BeginManualPublishCommand
 from app.application.youtube_access_token import YouTubeAccessTokenRefresher
 from app.application.youtube_publication_verification import (
     YOUTUBE_PROCESSING, YOUTUBE_PROCESSING_FAILED, YouTubePublicationUnverified, verify_youtube_publication,
@@ -50,10 +53,27 @@ from app.infrastructure.overlay_uploads import (
     PrivateObjectPreviewIssuer,
 )
 from app.infrastructure.publisher_oauth_repository import PublisherOAuthAttemptRepository
-from app.infrastructure.workflow_progression_repository import SqlAlchemyWorkflowProgressionRepository
+from app.infrastructure.workflow_progression_repository import (
+    SqlAlchemyWorkflowProgressionRepository,
+    verify_approved_export_for_publish,
+)
 from app.routers.auth import require_identity
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
+_bg_logger = logging.getLogger(__name__)
+_TIKTOK_PUBLISH_STEP_PREFIX = "publish:tiktok:"
+_ACTIVE_TIKTOK_RECEIPT_STATES = ("initiating", "submitted", "reconciliation_required", "succeeded")
+_VALID_MULTI_PUBLISH_PLATFORMS = frozenset({"tiktok", "youtube"})
+_VALID_TIKTOK_POST_MODES = frozenset({"DIRECT_POST", "SHARE_TO_DRAFT"})
+_VALID_TIKTOK_PRIVACY_LEVELS = frozenset({"PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "SELF_ONLY"})
+
+
+def _validate_youtube_video_result(video_id: str, video_url: str) -> tuple[str, str]:
+    clean_id = video_id.strip()
+    clean_url = video_url.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", clean_id) or clean_url != f"https://www.youtube.com/watch?v={clean_id}":
+        raise ValueError("YouTube publish result is invalid")
+    return clean_id, clean_url
 
 class OAuthStartResponse(BaseModel): authorization_url: str
 class PublisherConnectionResponse(BaseModel):
@@ -105,6 +125,8 @@ class MultiPublishRequest(BaseModel):
     workflow_run_id: uuid.UUID
     targets: list[MultiPublishTarget]
     note: str | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+    expected_artifact_sha256: str | None = Field(default=None, min_length=64, max_length=64)
 
 class MultiPublishTargetResult(BaseModel):
     publisher_connection_id: uuid.UUID
@@ -144,7 +166,7 @@ def start_youtube_oauth(organization_id: uuid.UUID, identity: VerifiedIdentity =
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, organization_id, Permission.PUBLISH_EXECUTE, identity.email)
         settings = YouTubePublisherSettings.from_env()
-        state, digest, expires = issue_state(organization_id, identity.subject)
+        state, digest, expires = issue_state(organization_id, identity.subject, provider="youtube")
         PublisherOAuthAttemptRepository(session).create(organization_id=organization_id, provider="youtube", state_digest=digest, requested_by_subject=identity.subject, expires_at=datetime.fromtimestamp(expires, UTC))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Organization permission denied") from exc
@@ -159,7 +181,7 @@ def start_tiktok_oauth(organization_id: uuid.UUID, identity: VerifiedIdentity = 
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, organization_id, Permission.PUBLISH_EXECUTE, identity.email)
         settings = TikTokPublisherSettings.from_env()
-        state, digest, expires = issue_state(organization_id, identity.subject)
+        state, digest, expires = issue_state(organization_id, identity.subject, provider="tiktok")
         PublisherOAuthAttemptRepository(session).create(organization_id=organization_id, provider="tiktok", state_digest=digest, requested_by_subject=identity.subject, expires_at=datetime.fromtimestamp(expires, UTC))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Organization permission denied") from exc
@@ -172,12 +194,13 @@ def start_tiktok_oauth(organization_id: uuid.UUID, identity: VerifiedIdentity = 
 @router.get("/tiktok/oauth/callback")
 def complete_tiktok_oauth(code: str, state: str, session: Session = Depends(get_session)) -> RedirectResponse:
     try:
-        payload = verify_state(state)
+        payload = verify_state(state, provider="tiktok")
         organization_id = uuid.UUID(str(payload["o"]))
         subject = str(payload["s"])
         nonce_digest = __import__("hashlib").sha256(str(payload["n"]).encode()).hexdigest()
         PublisherOAuthAttemptRepository(session).consume(organization_id=organization_id, provider="tiktok", state_digest=nonce_digest, requested_by_subject=subject)
         settings = TikTokPublisherSettings.from_env()
+        redirect_url = _console_callback_url("tiktok_oauth=connected")
         client = TikTokApiClient()
         tokens = client.exchange_authorization_code(code=code, client_key=settings.client_key, client_secret=settings.client_secret, redirect_uri=settings.redirect_uri)
         refresh_token = tokens.get("refresh_token")
@@ -201,31 +224,40 @@ def complete_tiktok_oauth(code: str, state: str, session: Session = Depends(get_
         else:
             connection.display_name, connection.encrypted_refresh_token, connection.scopes, connection.status, connection.connected_by_subject = display_name, encrypted, scopes, "active", subject
         session.commit()
+    except ConfigurationError as exc:
+        session.rollback()
+        _bg_logger.warning("TikTok OAuth configuration unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="TikTok integration is unavailable") from None
     except Exception as exc:
         session.rollback()
-        raise HTTPException(status_code=400, detail=f"TikTok connection could not be completed: {exc!s}") from exc
-    return RedirectResponse(_console_callback_url("tiktok_oauth=connected"), status_code=status.HTTP_303_SEE_OTHER)
+        _bg_logger.warning("TikTok OAuth callback failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="TikTok connection could not be completed") from None
+    return RedirectResponse(redirect_url, status_code=status.HTTP_303_SEE_OTHER)
 
 
 @router.get("/youtube/oauth/callback")
 def complete_youtube_oauth(code: str, state: str, session: Session = Depends(get_session)) -> RedirectResponse:
     try:
-        payload = verify_state(state)
+        payload = verify_state(state, provider="youtube")
         organization_id = uuid.UUID(str(payload["o"]))
         subject = str(payload["s"])
         nonce_digest = __import__("hashlib").sha256(str(payload["n"]).encode()).hexdigest()
         PublisherOAuthAttemptRepository(session).consume(organization_id=organization_id, provider="youtube", state_digest=nonce_digest, requested_by_subject=subject)
         settings = YouTubePublisherSettings.from_env()
+        redirect_url = _console_callback_url("youtube_oauth=connected")
         token = requests.post("https://oauth2.googleapis.com/token", data={"code": code, "client_id": settings.client_id, "client_secret": settings.client_secret, "redirect_uri": settings.redirect_uri, "grant_type": "authorization_code"}, timeout=(3, 20))
-        if token.status_code != 200: raise ValueError(f"Google authorization code exchange failed: {token.status_code} - {token.text}")
+        if token.status_code != 200:
+            raise ValueError("Google authorization code exchange failed")
         tokens = token.json()
         refresh_token = tokens.get("refresh_token")
         access_token = tokens.get("access_token")
-        if not isinstance(refresh_token, str) or not isinstance(access_token, str): raise ValueError(f"Google did not return reusable OAuth credentials. refresh_token present: {refresh_token is not None}, access_token present: {access_token is not None}")
+        if not isinstance(refresh_token, str) or not isinstance(access_token, str):
+            raise ValueError("Google did not return reusable OAuth credentials")
         channel = requests.get("https://www.googleapis.com/youtube/v3/channels", params={"part":"id,snippet","mine":"true"}, headers={"Authorization": f"Bearer {access_token}"}, timeout=(3, 20))
         data = channel.json() if channel.status_code == 200 else {}
         items = data.get("items") if isinstance(data, dict) else None
-        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict): raise ValueError(f"Google account has no uniquely selectable YouTube channel. Status: {channel.status_code}, items: {items}")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise ValueError("Google account has no uniquely selectable YouTube channel")
         item = items[0]; channel_id = item.get("id"); snippet = item.get("snippet")
         title = snippet.get("title") if isinstance(snippet, dict) else None
         if not isinstance(channel_id, str) or not isinstance(title, str): raise ValueError("YouTube channel identity is invalid")
@@ -236,18 +268,28 @@ def complete_youtube_oauth(code: str, state: str, session: Session = Depends(get
         else:
             connection.display_name, connection.encrypted_refresh_token, connection.status, connection.connected_by_subject = title, encrypted, "active", subject
         session.commit()
+    except ConfigurationError as exc:
+        session.rollback()
+        _bg_logger.warning("YouTube OAuth configuration unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="YouTube integration is unavailable") from None
     except (ValueError, requests.RequestException) as exc:
         session.rollback()
-        raise HTTPException(status_code=400, detail=f"YouTube connection could not be completed: {exc!s}") from exc
-    return RedirectResponse(_console_callback_url(), status_code=status.HTTP_303_SEE_OTHER)
+        _bg_logger.warning("YouTube OAuth callback failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="YouTube connection could not be completed") from None
+    return RedirectResponse(redirect_url, status_code=status.HTTP_303_SEE_OTHER)
 
 
 def _console_callback_url(param: str = "youtube_oauth=connected") -> str:
-    """Return a configured console origin only; never trust a browser redirect parameter."""
+    """Return a configured HTTPS console origin only; never trust a browser redirect parameter."""
+    from urllib.parse import urlsplit
+
     origins = [value.strip().rstrip("/") for value in (getenv("VISIONFLOW_WEB_ORIGINS") or "").split(",") if value.strip()]
-    if origins and (origins[0].startswith("https://") or origins[0].startswith("http://")):
-        return f"{origins[0]}/?{param}"
-    return f"http://localhost:5173/?{param}"
+    if not origins:
+        raise ConfigurationError("VISIONFLOW_WEB_ORIGINS must configure an HTTPS console origin")
+    parsed = urlsplit(origins[0])
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ConfigurationError("VISIONFLOW_WEB_ORIGINS must configure an HTTPS console origin")
+    return f"{origins[0]}/?{param}"
 
 
 @router.post("/multi-publish", response_model=MultiPublishResponse)
@@ -258,7 +300,7 @@ def dispatch_multi_publish(
 ) -> MultiPublishResponse:
     """
     Điều phối xuất bản đa nền tảng (TikTok + YouTube) cho một video đã duyệt.
-    Hỗ trợ tích chọn đồng thời nhiều kênh và các chế độ Direct Post / Share to Draft.
+    Bắt buộc workflow ở trạng thái APPROVED và khớp revision/checksum MP4 đã duyệt.
     """
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
@@ -267,54 +309,82 @@ def dispatch_multi_publish(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Organization permission denied") from exc
 
+    if not request.targets:
+        raise HTTPException(status_code=422, detail="At least one publish target is required")
+
+    seen_connection_ids: set[uuid.UUID] = set()
+    for target in request.targets:
+        if target.publisher_connection_id in seen_connection_ids:
+            raise HTTPException(status_code=422, detail="Duplicate publisher_connection_id in publish targets")
+        seen_connection_ids.add(target.publisher_connection_id)
+        normalized_platform = target.platform.lower()
+        if normalized_platform not in _VALID_MULTI_PUBLISH_PLATFORMS:
+            raise HTTPException(status_code=422, detail=f"Unsupported publish platform: {target.platform}")
+        if normalized_platform == "tiktok":
+            if target.post_mode not in _VALID_TIKTOK_POST_MODES:
+                raise HTTPException(status_code=422, detail=f"Unsupported TikTok post_mode: {target.post_mode}")
+            if target.privacy_level not in _VALID_TIKTOK_PRIVACY_LEVELS:
+                raise HTTPException(status_code=422, detail=f"Unsupported TikTok privacy_level: {target.privacy_level}")
+
+    youtube_targets = [t for t in request.targets if t.platform.lower() == "youtube"]
+    if len(youtube_targets) > 1:
+        raise HTTPException(status_code=422, detail="Only one YouTube target can be dispatched per workflow run")
+
     workflow = session.scalar(
         select(WorkflowRun)
         .join(VideoProject)
         .where(VideoProject.organization_id == request.organization_id, WorkflowRun.id == request.workflow_run_id)
+        .with_for_update()
     )
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow run not found")
     if (workflow.input_payload or {}).get("production_intake") is True:
         raise HTTPException(409, "Use the Production publication command for this workflow.")
+    if workflow.state != WorkflowState.APPROVED.value:
+        raise HTTPException(status_code=409, detail=f"Workflow state {workflow.state} is not publishable")
+
+    try:
+        approved_asset = verify_approved_export_for_publish(
+            session,
+            workflow,
+            request.organization_id,
+            expected_revision=request.expected_revision,
+            expected_artifact_sha256=request.expected_artifact_sha256,
+            lock_approval=True,
+        )
+    except WorkflowStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     project = session.get(VideoProject, workflow.project_id)
-    video_title = (project.title if project else "Video")
+    video_title = project.title if project else "Video"
 
-    # Lấy video URL
-    artifact = session.scalar(
-        select(MediaAsset).where(
-            MediaAsset.organization_id == request.organization_id,
-            MediaAsset.workflow_run_id == workflow.id,
-            MediaAsset.media_kind == "final_export",
+    download_url: str | None = None
+    try:
+        preview = PrivateObjectPreviewIssuer.from_env().issue_final_export(
+            workflow_run_id=workflow.id,
+            object_key=approved_asset.object_key,
         )
-    )
-    download_url = None
-    if artifact:
-        try:
-            preview = PrivateObjectPreviewIssuer.from_env().issue_final_export(workflow_run_id=workflow.id, object_key=artifact.object_key)
-            download_url = preview.download_url
-        except Exception:
-            download_url = artifact.object_key if str(artifact.object_key).startswith("http") else None
-
-    # Fallback to output_payload of render/publish steps if not found in MediaAsset
-    if not download_url:
-        render_step = session.scalar(
-            select(WorkflowStep).where(
-                WorkflowStep.workflow_run_id == workflow.id,
-                WorkflowStep.step_key.in_(["render", "dubbing", "publish", "composition"])
-            ).order_by(WorkflowStep.created_at.desc())
-        )
-        if render_step and isinstance(render_step.output_payload, dict):
-            download_url = (
-                render_step.output_payload.get("download_url")
-                or render_step.output_payload.get("video_url")
-                or render_step.output_payload.get("output_url")
-                or render_step.output_payload.get("artifact_url")
-            )
+        download_url = preview.download_url
+    except Exception:
+        download_url = approved_asset.object_key if str(approved_asset.object_key).startswith("http") else None
 
     results: list[MultiPublishTargetResult] = []
+    tiktok_targets = [t for t in request.targets if t.platform.lower() != "youtube"]
 
-    for target in request.targets:
+    for target in tiktok_targets:
+        step_key = f"{_TIKTOK_PUBLISH_STEP_PREFIX}{target.publisher_connection_id}"
+        existing_receipt = session.scalar(
+            select(WorkflowStep)
+            .where(WorkflowStep.workflow_run_id == workflow.id, WorkflowStep.step_key == step_key)
+            .with_for_update()
+        )
+        if existing_receipt is not None and existing_receipt.state in _ACTIVE_TIKTOK_RECEIPT_STATES:
+            raise HTTPException(
+                status_code=409,
+                detail="TikTok publish was already initiated for this workflow and channel; reconcile before retrying",
+            )
+
+    for target in tiktok_targets:
         connection = session.scalar(
             select(PublisherConnection).where(
                 PublisherConnection.id == target.publisher_connection_id,
@@ -322,7 +392,7 @@ def dispatch_multi_publish(
                 PublisherConnection.status == "active",
             )
         )
-        if not connection:
+        if not connection or connection.provider.lower() != target.platform.lower():
             results.append(
                 MultiPublishTargetResult(
                     publisher_connection_id=target.publisher_connection_id,
@@ -341,27 +411,83 @@ def dispatch_multi_publish(
         else:
             target_caption = target_title
 
-        # Xử lý theo Platform
         if connection.provider.lower() == "tiktok":
-            # Cách 1: TikTok Content Posting API
             try:
+                if not download_url:
+                    raise ValueError("Không tìm thấy URL video hợp lệ để gửi cho TikTok.")
                 cipher = PublisherTokenCipher.from_env()
                 refresh_tok = cipher.decrypt(connection.encrypted_refresh_token)
                 settings = TikTokPublisherSettings.from_env()
                 client = TikTokApiClient()
 
-                # Làm mới token
                 tokens = client.refresh_access_token(
                     refresh_token=refresh_tok,
                     client_key=settings.client_key,
                     client_secret=settings.client_secret,
                 )
-                act = tokens.get("access_token")
+                act = tokens.get("access_token") if isinstance(tokens, dict) else None
+                if not isinstance(act, str) or not act.strip():
+                    raise ValueError("TikTok không trả về access token hợp lệ.")
+            except ValueError as exc:
+                results.append(
+                    MultiPublishTargetResult(
+                        publisher_connection_id=connection.id,
+                        platform="tiktok",
+                        display_name=connection.display_name,
+                        status="failed",
+                        error_message=str(exc),
+                    )
+                )
+                continue
+            except Exception:
+                results.append(
+                    MultiPublishTargetResult(
+                        publisher_connection_id=connection.id,
+                        platform="tiktok",
+                        display_name=connection.display_name,
+                        status="failed",
+                        error_message="Không thể xác thực kết nối TikTok lúc này. Kiểm tra lại kết nối kênh.",
+                    )
+                )
+                continue
 
-                if not download_url:
-                    raise ValueError("Không tìm thấy URL video công khai để gửi cho TikTok.")
+            step_key = f"{_TIKTOK_PUBLISH_STEP_PREFIX}{connection.id}"
+            step = session.scalar(
+                select(WorkflowStep)
+                .where(WorkflowStep.workflow_run_id == workflow.id, WorkflowStep.step_key == step_key)
+                .with_for_update()
+            )
+            if step is not None and step.state in _ACTIVE_TIKTOK_RECEIPT_STATES:
+                raise HTTPException(
+                    status_code=409,
+                    detail="TikTok publish was already initiated for this workflow and channel; reconcile before retrying",
+                )
+            receipt_payload = {
+                "provider": "tiktok",
+                "publisher_connection_id": str(connection.id),
+                "post_mode": target.post_mode,
+                "privacy_level": target.privacy_level,
+                "artifact_asset_id": str(approved_asset.id),
+                "artifact_checksum_sha256": approved_asset.checksum_sha256,
+                "initiated_by": identity.subject,
+                "initiated_at": datetime.now(UTC).isoformat(),
+            }
+            if step is None:
+                step = WorkflowStep(
+                    workflow_run_id=workflow.id,
+                    step_key=step_key,
+                    state="initiating",
+                    attempt_count=1,
+                    output_payload=receipt_payload,
+                )
+                session.add(step)
+            else:
+                step.state = "initiating"
+                step.attempt_count = (step.attempt_count or 0) + 1
+                step.output_payload = receipt_payload
+            session.commit()
 
-                # Gọi API init video
+            try:
                 res = client.init_video_publish(
                     access_token=act,
                     video_url=download_url,
@@ -373,79 +499,181 @@ def dispatch_multi_publish(
                     disable_stitch=target.disable_stitch,
                     is_aigc=target.is_aigc,
                 )
-                publish_id = res.get("publish_id")
-
-                results.append(
-                    MultiPublishTargetResult(
-                        publisher_connection_id=connection.id,
-                        platform="tiktok",
-                        display_name=connection.display_name,
-                        status="success",
-                        external_video_id=publish_id,
-                        external_url="https://www.tiktok.com" if target.post_mode == "DIRECT_POST" else "tiktok://inbox",
-                    )
+                publish_id = res.get("publish_id") if isinstance(res, dict) else None
+                locked_step = session.scalar(
+                    select(WorkflowStep)
+                    .where(WorkflowStep.workflow_run_id == workflow.id, WorkflowStep.step_key == step_key)
+                    .with_for_update()
                 )
-            except Exception as exc:
-                results.append(
-                    MultiPublishTargetResult(
-                        publisher_connection_id=connection.id,
-                        platform="tiktok",
-                        display_name=connection.display_name,
-                        status="failed",
-                        error_message=str(exc),
-                    )
-                )
-        elif connection.provider.lower() == "youtube":
-            try:
-                workflow.state = WorkflowState.PUBLISHING.value
-                pub_step = session.scalar(
-                    select(WorkflowStep).where(
-                        WorkflowStep.workflow_run_id == workflow.id,
-                        WorkflowStep.step_key == "publish",
-                    )
-                )
-                payload = {
-                    "provider": "youtube",
-                    "publisher_connection_id": str(connection.id),
-                    "note": request.note,
-                    "title": target_title,
-                    "description": target.description or "",
-                    "hashtags": target.hashtags,
-                }
-                if pub_step:
-                    pub_step.output_payload = payload
-                    pub_step.state = "publishing"
-                else:
-                    session.add(
-                        WorkflowStep(
-                            workflow_run_id=workflow.id,
-                            step_key="publish",
-                            state="publishing",
-                            input_payload=payload,
-                            output_payload=payload,
+                if isinstance(publish_id, str) and publish_id.strip():
+                    clean_publish_id = publish_id.strip()
+                    if locked_step is not None:
+                        locked_step.state = "submitted"
+                        locked_step.output_payload = {
+                            **(locked_step.output_payload or {}),
+                            "publish_id": clean_publish_id,
+                            "submitted_at": datetime.now(UTC).isoformat(),
+                        }
+                        session.commit()
+                    results.append(
+                        MultiPublishTargetResult(
+                            publisher_connection_id=connection.id,
+                            platform="tiktok",
+                            display_name=connection.display_name,
+                            status="publishing",
+                            external_video_id=clean_publish_id,
+                            external_url=None,
                         )
                     )
-                session.commit()
-
-                results.append(
-                    MultiPublishTargetResult(
-                        publisher_connection_id=connection.id,
-                        platform="youtube",
-                        display_name=connection.display_name,
-                        status="publishing",
-                        external_url="https://studio.youtube.com",
+                else:
+                    if locked_step is not None:
+                        locked_step.state = "reconciliation_required"
+                        locked_step.output_payload = {
+                            **(locked_step.output_payload or {}),
+                            "error_code": "MISSING_PUBLISH_ID",
+                        }
+                        session.commit()
+                    results.append(
+                        MultiPublishTargetResult(
+                            publisher_connection_id=connection.id,
+                            platform="tiktok",
+                            display_name=connection.display_name,
+                            status="failed",
+                            error_message="TikTok không trả về publish_id; cần kiểm tra trên TikTok trước khi thử lại.",
+                        )
                     )
+            except TikTokApiException as exc:
+                locked_step = session.scalar(
+                    select(WorkflowStep)
+                    .where(WorkflowStep.workflow_run_id == workflow.id, WorkflowStep.step_key == step_key)
+                    .with_for_update()
                 )
-            except Exception as exc:
+                deterministic_client_reject = exc.status_code is not None and 400 <= exc.status_code < 500
+                if locked_step is not None:
+                    locked_step.state = "failed" if deterministic_client_reject else "reconciliation_required"
+                    locked_step.output_payload = {
+                        **(locked_step.output_payload or {}),
+                        "error_code": exc.error_code or (f"HTTP_{exc.status_code}" if exc.status_code else "AMBIGUOUS_PROVIDER_OUTCOME"),
+                    }
+                    session.commit()
                 results.append(
                     MultiPublishTargetResult(
                         publisher_connection_id=connection.id,
-                        platform="youtube",
+                        platform="tiktok",
                         display_name=connection.display_name,
                         status="failed",
-                        error_message=str(exc),
+                        error_message=(
+                            "TikTok từ chối yêu cầu khởi tạo xuất bản. Kiểm tra quyền kênh và cấu hình video."
+                            if deterministic_client_reject
+                            else "Không rõ TikTok đã nhận video hay chưa; cần kiểm tra trên TikTok trước khi thử lại."
+                        ),
                     )
                 )
+            except Exception:
+                locked_step = session.scalar(
+                    select(WorkflowStep)
+                    .where(WorkflowStep.workflow_run_id == workflow.id, WorkflowStep.step_key == step_key)
+                    .with_for_update()
+                )
+                if locked_step is not None:
+                    locked_step.state = "reconciliation_required"
+                    locked_step.output_payload = {
+                        **(locked_step.output_payload or {}),
+                        "error_code": "UNEXPECTED_DISPATCH_ERROR",
+                    }
+                    session.commit()
+                results.append(
+                    MultiPublishTargetResult(
+                        publisher_connection_id=connection.id,
+                        platform="tiktok",
+                        display_name=connection.display_name,
+                        status="failed",
+                        error_message="Không rõ TikTok đã nhận video hay chưa; cần kiểm tra trên TikTok trước khi thử lại.",
+                    )
+                )
+
+    if youtube_targets:
+        workflow = session.scalar(
+            select(WorkflowRun)
+            .join(VideoProject)
+            .where(VideoProject.organization_id == request.organization_id, WorkflowRun.id == request.workflow_run_id)
+            .with_for_update()
+        )
+        if workflow is None:
+            raise HTTPException(status_code=404, detail="Workflow run not found")
+
+    for target in youtube_targets:
+        connection = session.scalar(
+            select(PublisherConnection).where(
+                PublisherConnection.id == target.publisher_connection_id,
+                PublisherConnection.organization_id == request.organization_id,
+                PublisherConnection.provider == "youtube",
+                PublisherConnection.status == "active",
+            )
+        )
+        if not connection:
+            results.append(
+                MultiPublishTargetResult(
+                    publisher_connection_id=target.publisher_connection_id,
+                    platform="youtube",
+                    display_name=f"Channel {str(target.publisher_connection_id)[:8]}",
+                    status="failed",
+                    error_message="Kênh YouTube chưa được kết nối hoặc đã bị vô hiệu hóa.",
+                )
+            )
+            continue
+
+        try:
+            existing_manifest = dict(workflow.prompt_manifest) if isinstance(workflow.prompt_manifest, dict) else {}
+            existing_user = existing_manifest.get("publish_metadata_user")
+            merged_user = dict(existing_user) if isinstance(existing_user, dict) else {}
+            prior_yt = merged_user.get("youtube") if isinstance(merged_user.get("youtube"), dict) else {}
+            yt_override = dict(prior_yt)
+            if target.title:
+                yt_override["title"] = target.title
+            if target.description is not None:
+                yt_override["description"] = target.description
+            if target.hashtags:
+                yt_override["hashtags"] = list(target.hashtags)
+            merged_user["youtube"] = yt_override
+            existing_manifest["publish_metadata_user"] = merged_user
+            workflow.prompt_manifest = existing_manifest
+            session.flush()
+
+            BeginManualPublish(AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session))).execute(
+                BeginManualPublishCommand(
+                    organization_id=request.organization_id,
+                    workflow_run_id=workflow.id,
+                    publisher_connection_id=connection.id,
+                    publisher_provider=connection.provider,
+                    publisher_account_id=connection.provider_account_id,
+                    requested_by_subject=identity.subject,
+                    note=request.note,
+                )
+            )
+
+            results.append(
+                MultiPublishTargetResult(
+                    publisher_connection_id=connection.id,
+                    platform="youtube",
+                    display_name=connection.display_name,
+                    status="publishing",
+                    external_video_id=None,
+                    external_url=None,
+                )
+            )
+        except WorkflowStateConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception:
+            results.append(
+                MultiPublishTargetResult(
+                    publisher_connection_id=connection.id,
+                    platform="youtube",
+                    display_name=connection.display_name,
+                    status="failed",
+                    error_message="Không thể tạo yêu cầu xuất bản YouTube lúc này.",
+                )
+            )
 
     return MultiPublishResponse(workflow_run_id=request.workflow_run_id, results=results)
 
@@ -879,8 +1107,7 @@ def reconcile_one_production_publication(session: Session) -> bool:
 def complete_youtube_publication_attempt(publication_attempt_id: uuid.UUID, request: CompletePublicationAttemptRequest, identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session)) -> dict[str, str]:
     try:
         _require_publisher_identity(identity)
-        if not request.video_id.strip() or not request.video_url.startswith("https://www.youtube.com/watch?v="):
-            raise ValueError()
+        video_id, video_url = _validate_youtube_video_result(request.video_id, request.video_url)
         attempt = _publication_attempt_for_update(session, publication_attempt_id, request.organization_id)
         if attempt is None or attempt.publisher_connection_id != request.publisher_connection_id:
             raise LookupError()
@@ -890,15 +1117,13 @@ def complete_youtube_publication_attempt(publication_attempt_id: uuid.UUID, requ
         if workflow is not None and (workflow.input_payload or {}).get("production_intake") is True:
             if attempt.state != "uploading" or workflow.state != WorkflowState.PUBLISHING:
                 raise _AttemptLeaseInvalid()
-            if request.video_url != f"https://www.youtube.com/watch?v={request.video_id}":
-                raise ValueError("Video URL must match the YouTube video ID")
-            if attempt.external_video_id and attempt.external_video_id != request.video_id:
+            if attempt.external_video_id and attempt.external_video_id != video_id:
                 raise ValueError("Attempt already refers to another YouTube video")
             try:
-                verified = _verify_production_video(session, attempt, request.organization_id, request.video_id)
+                verified = _verify_production_video(session, attempt, request.organization_id, video_id)
             except (YouTubePublicationUnverified, LookupError, RuntimeError, OSError) as exc:
-                attempt.external_video_id = request.video_id
-                attempt.external_url = request.video_url
+                attempt.external_video_id = video_id
+                attempt.external_url = video_url
                 attempt.failure_code = exc.reason if isinstance(exc, YouTubePublicationUnverified) else "UPLOAD_RECONCILIATION_REQUIRED"
                 if attempt.failure_code == YOUTUBE_PROCESSING_FAILED:
                     attempt.lease_token = None
@@ -906,7 +1131,7 @@ def complete_youtube_publication_attempt(publication_attempt_id: uuid.UUID, requ
                 session.commit()
                 raise HTTPException(409, detail={"code": "YOUTUBE_PUBLICATION_UNVERIFIED"}) from None
         return _finish_publication_attempt(
-            session, attempt, workflow, request.organization_id, request.video_id, request.video_url, verified,
+            session, attempt, workflow, request.organization_id, video_id, video_url, verified,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Publisher service identity is not authorized") from exc
@@ -996,14 +1221,13 @@ def complete_youtube_publish(workflow_run_id: uuid.UUID, request: CompleteYouTub
         ))
         if workflow and (workflow.input_payload or {}).get("production_intake") is True:
             raise HTTPException(409, "Production requires a leased publication attempt.")
-        if not request.video_id.strip() or not request.video_url.startswith("https://www.youtube.com/watch?v="):
-            raise ValueError("YouTube result is invalid")
+        video_id, video_url = _validate_youtube_video_result(request.video_id, request.video_url)
         publish = session.scalar(select(WorkflowStep).where(WorkflowStep.workflow_run_id == workflow_run_id, WorkflowStep.step_key == "publish"))
         payload = publish.output_payload if publish and isinstance(publish.output_payload, dict) else {}
         if payload.get("publisher_connection_id") != str(request.publisher_connection_id):
             raise LookupError()
         result = AdvanceWorkflow(SqlAlchemyWorkflowProgressionRepository(session)).execute(
-            AdvanceWorkflowCommand(organization_id=request.organization_id, workflow_run_id=workflow_run_id, expected_state=WorkflowState.PUBLISHING, target_state=WorkflowState.PUBLISHED, output_payload={"provider": "youtube", "publisher_connection_id": str(request.publisher_connection_id), "external_video_id": request.video_id, "external_url": request.video_url}, trace_id=uuid.uuid4().hex)
+            AdvanceWorkflowCommand(organization_id=request.organization_id, workflow_run_id=workflow_run_id, expected_state=WorkflowState.PUBLISHING, target_state=WorkflowState.PUBLISHED, output_payload={"provider": "youtube", "publisher_connection_id": str(request.publisher_connection_id), "external_video_id": video_id, "external_url": video_url}, trace_id=uuid.uuid4().hex)
         )
         return {"workflow_run_id": str(result.workflow_run_id), "state": result.state.value}
     except PermissionError as exc:
@@ -1127,6 +1351,18 @@ def _issue_youtube_manifest(session: Session, workflow: WorkflowRun, organizatio
     )
     if artifact is None:
         raise LookupError()
+    if approval is not None and delegated is None:
+        try:
+            artifact = verify_approved_export_for_publish(
+                session,
+                workflow,
+                organization_id,
+                lock_approval=False,
+                preloaded_approval=approval,
+                preloaded_asset=artifact,
+            )
+        except WorkflowStateConflict as exc:
+            raise OverlayUploadVerificationError("Approved export is stale or superseded") from exc
     connection = session.scalar(
         select(PublisherConnection).where(
             PublisherConnection.id == publisher_connection_id,

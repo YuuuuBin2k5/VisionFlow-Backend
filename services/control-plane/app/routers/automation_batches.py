@@ -22,7 +22,7 @@ from app.core.oidc import VerifiedIdentity
 from app.domain.authorization import Permission
 from app.infrastructure.database import get_session
 from app.infrastructure.membership_repository import SqlAlchemyOrganizationMembershipRepository
-from app.infrastructure.models import AutomationBatch, AutomationJob, PublisherConnection, VideoProject, WorkflowRun
+from app.infrastructure.models import AutomationBatch, AutomationJob, PublicationAttempt, PublisherConnection, VideoProject, WorkflowRun
 from app.infrastructure.production_workflow_repository import SqlAlchemyProductionWorkflowRepository
 from app.routers.auth import require_identity
 from production.contracts import ProductionRunStatus, ReviewSource
@@ -778,6 +778,22 @@ def get_automation_batch(
     return _response(batch, _reconcile(session, batch))
 
 
+_BATCH_CANCEL_PROTECTED_WORKFLOW_STATES = frozenset({"CANCELED", "PUBLISHED", "FAILED", "PUBLISHING", "APPROVED"})
+_ACTIVE_ATTEMPT_STATES = ("pending", "requested", "claimed", "uploading")
+
+
+def _has_active_attempt(session: Session, workflow_run_id: uuid.UUID) -> bool:
+    existing = session.scalar(
+        select(PublicationAttempt.id)
+        .where(
+            PublicationAttempt.workflow_run_id == workflow_run_id,
+            PublicationAttempt.state.in_(_ACTIVE_ATTEMPT_STATES),
+        )
+        .limit(1)
+    )
+    return isinstance(existing, uuid.UUID)
+
+
 @router.post("/organizations/{organization_id}/automation-batches/{batch_id}/cancel", response_model=AutomationBatchResponse)
 async def cancel_automation_batch(
     organization_id: uuid.UUID,
@@ -809,15 +825,25 @@ async def cancel_automation_batch(
 
             if not cancelled_via_orchestrator:
                 # Fallback: production_run_id may be a Studio WorkflowRun UUID.
-                # Directly update its state in the DB so it no longer appears QUEUED.
+                # Scope strictly by organization_id and protect APPROVED/PUBLISHING/active attempts.
                 try:
                     wf_id = uuid.UUID(job.production_run_id)
-                    wf_run = session.get(WorkflowRun, wf_id)
-                    if wf_run and wf_run.state not in ("CANCELED", "PUBLISHED", "FAILED"):
+                    wf_run = session.scalar(
+                        select(WorkflowRun)
+                        .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+                        .where(WorkflowRun.id == wf_id, VideoProject.organization_id == organization_id)
+                        .with_for_update()
+                    )
+                    if (
+                        wf_run is not None
+                        and wf_run.state not in _BATCH_CANCEL_PROTECTED_WORKFLOW_STATES
+                        and not _has_active_attempt(session, wf_run.id)
+                    ):
+                        old_state = wf_run.state
                         wf_run.state = "CANCELED"
                         logger.info(
                             "Directly cancelled WorkflowRun %s (was %s) for batch job %s",
-                            wf_id, wf_run.state, job.id,
+                            wf_id, old_state, job.id,
                         )
                 except (ValueError, Exception) as wf_err:
                     logger.warning("Could not cancel WorkflowRun for job %s: %s", job.id, wf_err)
@@ -892,17 +918,23 @@ def cleanup_orphaned_workflow_runs(
         except (ValueError, TypeError):
             continue  # not a UUID — skip (might be an auto_production run ID)
 
-        wf_run = session.get(WorkflowRun, wf_id)
+        wf_run = session.scalar(
+            select(WorkflowRun)
+            .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+            .where(VideoProject.organization_id == organization_id, WorkflowRun.id == wf_id)
+            .with_for_update()
+        )
         if wf_run is None:
             continue
-        if wf_run.state in ("CANCELED", "PUBLISHED", "FAILED"):
-            continue  # already terminal — nothing to do
+        if wf_run.state in _BATCH_CANCEL_PROTECTED_WORKFLOW_STATES or _has_active_attempt(session, wf_run.id):
+            continue  # protected or already terminal — nothing to do
 
+        old_state = wf_run.state
         wf_run.state = "CANCELED"
         cleaned_ids.append(str(wf_id))
         logger.info(
             "cleanup_orphaned_workflow_runs: CANCELED WorkflowRun %s (was %s, job=%s, batch=%s)",
-            wf_id, wf_run.state, job.id, job.batch_id,
+            wf_id, old_state, job.id, job.batch_id,
         )
 
     # 2. If include_all_queued is True, also cancel any remaining QUEUED runs for this org
@@ -914,9 +946,10 @@ def cleanup_orphaned_workflow_runs(
                 VideoProject.organization_id == organization_id,
                 WorkflowRun.state == "QUEUED",
             )
+            .with_for_update()
         ))
         for wf_run in queued_runs:
-            if str(wf_run.id) not in cleaned_ids:
+            if str(wf_run.id) not in cleaned_ids and not _has_active_attempt(session, wf_run.id):
                 wf_run.state = "CANCELED"
                 cleaned_ids.append(str(wf_run.id))
                 logger.info(
@@ -1115,6 +1148,8 @@ async def schedule_automation_job(
     _authorize(session, identity, organization_id, Permission.WORKFLOW_ADVANCE)
     if request.auto_publish_policy == "AUTO_SCHEDULE":
         _authorize(session, identity, organization_id, Permission.PUBLISH_EXECUTE)
+    elif request.auto_publish_policy == "AUTO_APPROVE":
+        _authorize(session, identity, organization_id, Permission.PUBLISH_APPROVE)
     batch = session.scalar(select(AutomationBatch).where(
         AutomationBatch.id == batch_id, AutomationBatch.organization_id == organization_id
     ).with_for_update())
@@ -1123,7 +1158,7 @@ async def schedule_automation_job(
     ))
     if batch is None or job is None:
         raise HTTPException(status_code=404, detail="Automation batch or job not found")
-    if request.auto_publish_policy == "AUTO_SCHEDULE" and request.schedule_platform != "YOUTUBE":
+    if request.auto_publish_policy in ("AUTO_SCHEDULE", "AUTO_APPROVE") and request.schedule_platform != "YOUTUBE":
         raise HTTPException(status_code=422, detail="Automated publishing currently supports YouTube only")
 
     dt: datetime | None = None
@@ -1139,7 +1174,7 @@ async def schedule_automation_job(
 
     if job.production_run_id:
         run = run_repository.get(job.production_run_id)
-        if run:
+        if run and str(getattr(run, "organization_id", "") or "") == str(organization_id):
             run.scheduled_publish_at = dt
             run.schedule_platform = request.schedule_platform
             run.auto_publish_policy = request.auto_publish_policy
@@ -1187,7 +1222,7 @@ async def batch_schedule_jobs(
         job.auto_publish_policy = "AUTO_SCHEDULE"
         if job.production_run_id:
             run = run_repository.get(job.production_run_id)
-            if run:
+            if run and str(getattr(run, "organization_id", "") or "") == str(organization_id):
                 run.scheduled_publish_at = sched_time
                 run.schedule_platform = request.platform
                 run.auto_publish_policy = "AUTO_SCHEDULE"
@@ -1217,7 +1252,7 @@ async def generate_batch_thumbnails(
     identity: VerifiedIdentity = Depends(require_identity),
     session: Session = Depends(get_session),
 ) -> GenerateThumbnailsResponse:
-    _authorize(session, identity, organization_id, Permission.WORKFLOW_VIEW)
+    _authorize(session, identity, organization_id, Permission.WORKFLOW_ADVANCE)
 
     # 1. Trích xuất API Key Gemini trực tiếp từ bảng provider_credentials trong Database
     db_gemini_key: str | None = None

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import requests as _requests_mod
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response, status
@@ -106,7 +108,10 @@ from app.infrastructure.repositories import (
     SqlAlchemyNarrationResultRepository,
     SqlAlchemyShortFormWorkflowRepository,
 )
-from app.infrastructure.workflow_progression_repository import SqlAlchemyWorkflowProgressionRepository
+from app.infrastructure.workflow_progression_repository import (
+    SqlAlchemyWorkflowProgressionRepository,
+    verify_approved_export_for_publish,
+)
 from app.routers.auth import require_identity
 
 router = APIRouter(tags=["workflows"])
@@ -192,6 +197,7 @@ class PublicationAttemptResponse(BaseModel):
 class PublicationAttemptHistoryItem(PublicationAttemptResponse):
     title: str
     created_at: datetime
+    is_production: bool = False
 
 
 class PublicationAttemptHistoryResponse(BaseModel):
@@ -201,6 +207,8 @@ class PublicationAttemptHistoryResponse(BaseModel):
 class CreatePublicationAttemptRequest(BaseModel):
     organization_id: uuid.UUID
     publisher_connection_id: uuid.UUID
+    expected_revision: int | None = Field(default=None, ge=0)
+    expected_artifact_sha256: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class ReconcilePublishedAttemptRequest(BaseModel):
@@ -571,7 +579,7 @@ def get_execution_context(
 ) -> WorkflowExecutionContextResponse:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_VIEW
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
         )
         run = session.scalar(
             select(WorkflowRun).join(VideoProject, VideoProject.id == WorkflowRun.project_id).where(
@@ -612,6 +620,7 @@ def create_short_form_workflow(
             identity.subject,
             request.organization_id,
             Permission.WORKFLOW_CREATE,
+            identity.email,
         )
         result = CreateShortFormWorkflow(SqlAlchemyShortFormWorkflowRepository(session)).execute(
             CreateShortFormCommand(
@@ -648,7 +657,7 @@ def save_creative_draft(
 ) -> Response:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         SaveCreativeDraft(SqlAlchemyCreativeDraftRepository(session)).execute(
             SaveCreativeDraftCommand(
@@ -700,7 +709,7 @@ def get_creative_document(
 ) -> CreativeDocumentResponse:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_VIEW
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
         )
         snapshot = SqlAlchemyCreativeDocumentRepository(session).read(organization_id, workflow_run_id)
         if snapshot is None:
@@ -723,7 +732,7 @@ def save_creative_document(
 ) -> CreativeDocumentResponse:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         snapshot = SqlAlchemyCreativeDocumentRepository(session).save(
             organization_id=request.organization_id,
@@ -753,7 +762,7 @@ def lock_creative_document(
 ) -> CreativeDocumentResponse:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         repository = SqlAlchemyCreativeDocumentRepository(session)
         snapshot = repository.lock(
@@ -779,7 +788,9 @@ def get_composition(
     identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     try:
-        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, organization_id, Permission.WORKFLOW_VIEW)
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, organization_id, Permission.WORKFLOW_VIEW, identity.email
+        )
         result = SqlAlchemyCompositionRepository(session).read(organization_id, workflow_run_id)
         if result is None: raise LookupError("Composition not found")
         return result
@@ -824,7 +835,7 @@ def save_composition(
 ) -> dict[str, Any]:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         tracks = [track.model_dump() for track in request.tracks]
         validate_composition_for_v1(aspect_ratio=request.aspect_ratio, tracks=tracks)
@@ -852,7 +863,7 @@ def lock_composition(
 ) -> dict[str, Any]:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE, identity.email
         )
         repository = SqlAlchemyCompositionRepository(session)
         composition = repository.read(request.organization_id, workflow_run_id)
@@ -882,7 +893,9 @@ def create_overlay_upload(
     identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session),
 ) -> OverlayUploadTicketResponse:
     try:
-        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, request.organization_id, Permission.WORKFLOW_CREATE)
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.WORKFLOW_CREATE, identity.email
+        )
         exists = session.scalar(select(WorkflowRun.id).join(VideoProject, VideoProject.id == WorkflowRun.project_id).where(
             WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id,
         ))
@@ -903,6 +916,35 @@ def create_overlay_upload(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
+_RESTRICTED_TRANSITION_TARGETS = frozenset({WorkflowState.APPROVED, WorkflowState.PUBLISHING, WorkflowState.PUBLISHED})
+_ACTIVE_ATTEMPT_STATES = ("pending", "requested", "claimed", "uploading")
+_ACTIVE_TIKTOK_RECEIPT_STATES = ("initiating", "submitted", "reconciliation_required")
+_NON_DELETABLE_PUBLISH_STATES = frozenset({"APPROVED", "PUBLISHING"})
+
+
+def _has_active_publication_attempt(session: Session, workflow_run_id: uuid.UUID) -> bool:
+    existing = session.scalar(
+        select(PublicationAttempt.id)
+        .where(
+            PublicationAttempt.workflow_run_id == workflow_run_id,
+            PublicationAttempt.state.in_(_ACTIVE_ATTEMPT_STATES),
+        )
+        .limit(1)
+    )
+    if isinstance(existing, uuid.UUID):
+        return True
+    existing_tiktok = session.scalar(
+        select(WorkflowStep.id)
+        .where(
+            WorkflowStep.workflow_run_id == workflow_run_id,
+            WorkflowStep.step_key.like("publish:tiktok:%"),
+            WorkflowStep.state.in_(_ACTIVE_TIKTOK_RECEIPT_STATES),
+        )
+        .limit(1)
+    )
+    return isinstance(existing_tiktok, uuid.UUID)
+
+
 @router.post(
     "/workflows/{workflow_run_id}/transitions",
     response_model=WorkflowTransitionResponse,
@@ -920,7 +962,17 @@ def advance_workflow(
             identity.subject,
             request.organization_id,
             Permission.WORKFLOW_ADVANCE,
+            identity.email,
         )
+        if request.target_state in _RESTRICTED_TRANSITION_TARGETS:
+            raise WorkflowStateConflict(
+                f"Direct transition to '{request.target_state.value}' is forbidden; "
+                "use the dedicated approval, publish, or reconciliation endpoint"
+            )
+        if request.expected_state == WorkflowState.PUBLISHING and _has_active_publication_attempt(session, workflow_run_id):
+            raise WorkflowStateConflict(
+                "Active publication attempt must be finalized or reconciled through publication endpoints"
+            )
         if request.target_state in {WorkflowState.PUBLISHING, WorkflowState.PUBLISHED, WorkflowState.FAILED}:
             workflow = session.scalar(select(WorkflowRun).join(VideoProject).where(
                 WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id,
@@ -950,7 +1002,7 @@ def advance_workflow(
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found") from exc
     except WorkflowStateConflict as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Workflow state conflict") from exc
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
@@ -1121,6 +1173,9 @@ def submit_workflow(
 ) -> WorkflowTransitionResponse:
     """Producer intake boundary: DRAFT -> READY -> QUEUED."""
     try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.WORKFLOW_ADVANCE, identity.email
+        )
         workflow_run = session.scalar(
             select(WorkflowRun)
             .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
@@ -1219,6 +1274,23 @@ def submit_workflow(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
+_DISPATCHABLE_WORKFLOW_STATES = frozenset({"DRAFT", "READY", "QUEUED", "RENDERING", "FAILED"})
+_RESERVED_DISPATCH_PAYLOAD_KEYS = frozenset(
+    {
+        "organization_id",
+        "workflow_run_id",
+        "production_intake",
+        "voice_dispatch_started",
+        "voice_context",
+        "approved_revision",
+        "approved_artifact_sha256",
+        "approved_by_subject",
+        "approval_id",
+    }
+)
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
 @router.post(
     "/workflows/{workflow_run_id}/dispatch-render",
     response_model=DispatchRenderResponse,
@@ -1231,17 +1303,62 @@ def dispatch_render(
     identity: VerifiedIdentity = Depends(require_identity),
     session: Session = Depends(get_session),
 ) -> DispatchRenderResponse:
+    try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.WORKFLOW_ADVANCE, identity.email
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
+
+    target = request.render_target.strip().upper()
+    if target not in {"LOCAL", "MODAL", "GITHUB"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported render_target; expected LOCAL, MODAL, or GITHUB",
+        )
+
     workflow_run = session.scalar(
         select(WorkflowRun)
         .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
         .where(VideoProject.organization_id == request.organization_id, WorkflowRun.id == workflow_run_id)
+        .with_for_update()
     )
     if workflow_run is None:
         raise HTTPException(status_code=404, detail="Workflow run not found")
 
-    target = request.render_target.upper()
-    if target not in {"LOCAL", "MODAL", "GITHUB"}:
-        target = "LOCAL"
+    if workflow_run.state not in _DISPATCHABLE_WORKFLOW_STATES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Workflow state '{workflow_run.state}' cannot be dispatched for rendering",
+        )
+
+    modal_url = ""
+    gh_token = ""
+    gh_repo = ""
+    if target == "MODAL":
+        modal_url = os.getenv("MODAL_WEBHOOK_URL", "").strip()
+        parsed_modal = urlparse(modal_url)
+        if (
+            not modal_url
+            or parsed_modal.scheme != "https"
+            or not (parsed_modal.hostname or "").endswith(".modal.run")
+            or parsed_modal.username
+            or parsed_modal.password
+            or parsed_modal.query
+            or parsed_modal.fragment
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Modal render webhook is not configured",
+            )
+    elif target == "GITHUB":
+        gh_token = os.getenv("GITHUB_TOKEN", "").strip()
+        gh_repo = os.getenv("GITHUB_REPO", "").strip()
+        if not gh_repo or not _GITHUB_REPO_RE.fullmatch(gh_repo):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="GitHub render runner is not configured",
+            )
 
     manifest = dict(workflow_run.prompt_manifest or {})
     manifest["render_target"] = target
@@ -1250,6 +1367,8 @@ def dispatch_render(
     inp = dict(workflow_run.input_payload or {})
     inp["render_target"] = target
     for k, v in request.extra_payload.items():
+        if k in _RESERVED_DISPATCH_PAYLOAD_KEYS or k.startswith("_"):
+            continue
         if v is not None and v != "":
             inp[k] = v
     workflow_run.input_payload = inp
@@ -1261,7 +1380,6 @@ def dispatch_render(
     session.commit()
 
     if target == "MODAL":
-        modal_url = os.getenv("MODAL_WEBHOOK_URL", "https://yuuuubin2k5--visionflow-render-engine-webhook-job.modal.run")
         payload = {
             "workflow_run_id": str(workflow_run_id),
             "session_id": str(workflow_run_id),
@@ -1284,8 +1402,6 @@ def dispatch_render(
         )
 
     elif target == "GITHUB":
-        gh_token = os.getenv("GITHUB_TOKEN", "").strip()
-        gh_repo = os.getenv("GITHUB_REPO", "YuuuuBin2k5/YuuuBin_Agent_Bot").strip()
         gh_workflow_url = f"https://github.com/{gh_repo}/actions/workflows/visionflow-render-free.yml"
 
         if gh_token:
@@ -1490,7 +1606,31 @@ def list_failed_publications(organization_id: uuid.UUID, limit: int = Query(defa
         payload = failure.output_payload if failure and isinstance(failure.output_payload, dict) else {}
         if not _is_youtube_publish_failure(failure):
             continue
-        items.append(FailedPublicationResponse(workflow_run_id=workflow.id, project_id=project.id, title=project.title, state=workflow.state, created_at=workflow.created_at, failure_code=payload.get("failure_code") if isinstance(payload.get("failure_code"), str) else None))
+        approved_row = session.execute(
+            select(PublishApproval, MediaAsset)
+            .outerjoin(MediaAsset, MediaAsset.id == PublishApproval.export_asset_id)
+            .where(
+                PublishApproval.workflow_run_id == workflow.id,
+                PublishApproval.decision == "approved",
+            )
+            .order_by(PublishApproval.created_at.desc())
+            .limit(1)
+        ).first()
+        asset = approved_row[1] if approved_row is not None else None
+        meta = asset.metadata_json if asset is not None and isinstance(asset.metadata_json, dict) else {}
+        rev = meta.get("review_revision")
+        items.append(
+            FailedPublicationResponse(
+                workflow_run_id=workflow.id,
+                project_id=project.id,
+                title=project.title,
+                state=workflow.state,
+                created_at=workflow.created_at,
+                failure_code=payload.get("failure_code") if isinstance(payload.get("failure_code"), str) else None,
+                approved_artifact_sha256=asset.checksum_sha256 if asset is not None else None,
+                approved_revision=rev if isinstance(rev, int) else None,
+            )
+        )
     return FailedPublicationQueueResponse(items=items)
 
 
@@ -1501,14 +1641,14 @@ def list_publication_attempts(organization_id: uuid.UUID, limit: int = Query(def
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
     rows = session.execute(
-        select(PublicationAttempt, VideoProject)
+        select(PublicationAttempt, VideoProject, WorkflowRun)
         .join(WorkflowRun, WorkflowRun.id == PublicationAttempt.workflow_run_id)
         .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
         .where(VideoProject.organization_id == organization_id)
         .order_by(PublicationAttempt.created_at.desc())
         .limit(limit)
     ).all()
-    return PublicationAttemptHistoryResponse(items=[PublicationAttemptHistoryItem(id=attempt.id, workflow_run_id=attempt.workflow_run_id, publisher_connection_id=attempt.publisher_connection_id, attempt_number=attempt.attempt_number, state=attempt.state, failure_code=attempt.failure_code, external_url=attempt.external_url, external_video_id=attempt.external_video_id, title=project.title, created_at=attempt.created_at) for attempt, project in rows])
+    return PublicationAttemptHistoryResponse(items=[PublicationAttemptHistoryItem(id=attempt.id, workflow_run_id=attempt.workflow_run_id, publisher_connection_id=attempt.publisher_connection_id, attempt_number=attempt.attempt_number, state=attempt.state, failure_code=attempt.failure_code, external_url=attempt.external_url, external_video_id=attempt.external_video_id, title=project.title, created_at=attempt.created_at, is_production=(workflow_run.input_payload or {}).get("production_intake") is True) for attempt, project, workflow_run in rows])
 
 
 @router.post("/workflows/{workflow_run_id}/publication-attempts", response_model=PublicationAttemptResponse)
@@ -1520,13 +1660,23 @@ def create_publication_attempt(
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ) -> PublicationAttemptResponse:
     try:
-        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE)
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE, identity.email
+        )
         workflow = session.scalar(select(WorkflowRun).join(VideoProject).where(WorkflowRun.id == workflow_run_id, VideoProject.organization_id == request.organization_id).with_for_update())
-        connection = session.scalar(select(PublisherConnection).where(PublisherConnection.id == request.publisher_connection_id, PublisherConnection.organization_id == request.organization_id, PublisherConnection.status == "active"))
+        connection = session.scalar(select(PublisherConnection).where(PublisherConnection.id == request.publisher_connection_id, PublisherConnection.organization_id == request.organization_id, PublisherConnection.provider == "youtube", PublisherConnection.status == "active"))
         failure = session.scalar(select(WorkflowStep).where(WorkflowStep.workflow_run_id == workflow_run_id, WorkflowStep.step_key == "failure"))
         if workflow is None or connection is None or workflow.state != WorkflowState.FAILED.value or not _is_youtube_publish_failure(failure): raise LookupError()
-        if (workflow.input_payload or {}).get("production_intake") is True:
+        if (getattr(workflow, "input_payload", None) or {}).get("production_intake") is True:
             raise HTTPException(409, "Production publication requires reconciliation or a new reviewed workflow.")
+        verify_approved_export_for_publish(
+            session,
+            workflow,
+            request.organization_id,
+            expected_revision=request.expected_revision,
+            expected_artifact_sha256=request.expected_artifact_sha256,
+            lock_approval=True,
+        )
         active_attempt = session.scalar(
             select(PublicationAttempt).where(
                 PublicationAttempt.workflow_run_id == workflow_run_id,
@@ -1566,6 +1716,7 @@ def create_publication_attempt(
     except PermissionError as exc: raise HTTPException(status_code=403, detail="Organization permission denied") from exc
     except LookupError as exc: raise HTTPException(status_code=404, detail="Failed publish handoff or active channel not found") from exc
     except ActivePublicationAttemptError as exc: raise HTTPException(status_code=409, detail="PUBLICATION_ATTEMPT_ALREADY_ACTIVE") from exc
+    except WorkflowStateConflict as exc: raise HTTPException(status_code=409, detail=str(exc)) from exc
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail="PUBLICATION_ATTEMPT_ALREADY_ACTIVE") from exc
@@ -1576,9 +1727,19 @@ def create_publication_attempt(
 def reconcile_published_attempt(workflow_run_id: uuid.UUID, publication_attempt_id: uuid.UUID, request: ReconcilePublishedAttemptRequest, identity: VerifiedIdentity = Depends(require_identity), session: Session = Depends(get_session)) -> WorkflowTransitionResponse:
     """Close an uncertain external upload only after an authorized operator verified YouTube."""
     try:
-        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE)
-        if not request.video_url.startswith("https://www.youtube.com/watch?v="):
-            raise ValueError("video_url must be a YouTube watch URL")
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE, identity.email)
+        video_id = request.video_id.strip()
+        video_url = request.video_url.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+            raise ValueError("video_id must be a valid YouTube video identifier")
+        parsed_url = urlsplit(video_url)
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.netloc != "www.youtube.com"
+            or parsed_url.path != "/watch"
+            or parse_qs(parsed_url.query).get("v") != [video_id]
+        ):
+            raise ValueError("video_url must be a YouTube watch URL matching video_id")
         workflow = session.scalar(
             select(WorkflowRun)
             .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
@@ -1592,11 +1753,16 @@ def reconcile_published_attempt(workflow_run_id: uuid.UUID, publication_attempt_
         )
         if workflow is None or attempt is None:
             raise LookupError()
+        if (workflow.input_payload or {}).get("production_intake") is True:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Production publications must be reconciled via YouTube verification endpoints.",
+            )
         if workflow.state != WorkflowState.PUBLISHING.value or attempt.state != "uploading":
             raise WorkflowStateConflict("Publication attempt is not awaiting reconciliation")
         attempt.state = "succeeded"
-        attempt.external_video_id = request.video_id
-        attempt.external_url = request.video_url
+        attempt.external_video_id = video_id
+        attempt.external_url = video_url
         attempt.failure_code = None
         attempt.lease_token = None
         attempt.lease_expires_at = None
@@ -1606,7 +1772,7 @@ def reconcile_published_attempt(workflow_run_id: uuid.UUID, publication_attempt_
                 workflow_run_id=workflow_run_id,
                 expected_state=WorkflowState.PUBLISHING,
                 target_state=WorkflowState.PUBLISHED,
-                output_payload={"provider": "youtube", "publisher_connection_id": str(attempt.publisher_connection_id), "external_video_id": request.video_id, "external_url": request.video_url, "reconciled_by_subject": identity.subject},
+                output_payload={"provider": "youtube", "publisher_connection_id": str(attempt.publisher_connection_id), "external_video_id": video_id, "external_url": video_url, "reconciled_by_subject": identity.subject},
                 trace_id=uuid.uuid4().hex,
             )
         )
@@ -1740,6 +1906,7 @@ def open_manual_approval(
             identity.subject,
             request.organization_id,
             Permission.WORKFLOW_ADVANCE,
+            identity.email,
         )
 
         # STRICT: Must have a verified MediaAsset produced for this workflow before moving to review
@@ -1799,6 +1966,7 @@ def approve_manual_approval(
             identity.subject,
             request.organization_id,
             Permission.PUBLISH_APPROVE,
+            identity.email,
         )
 
         reviewer_sub = (identity.subject if identity and identity.subject else "").strip()
@@ -2349,7 +2517,7 @@ def set_youtube_thumbnail_endpoint(
 ) -> dict:
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE
+            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE, identity.email
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
@@ -2467,7 +2635,7 @@ def begin_manual_publish(
     """
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE
+            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE, identity.email
         )
         connection = session.scalar(
             select(PublisherConnection).where(
@@ -2647,11 +2815,25 @@ def revert_to_queue(
     """Admin feature: Revert a workflow run from PUBLISHED/FAILED back to APPROVED state so it can be re-scheduled."""
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, request.organization_id, Permission.WORKFLOW_VIEW
+            identity.subject, request.organization_id, Permission.PUBLISH_EXECUTE, identity.email
         )
-        wf = session.scalar(select(WorkflowRun).where(WorkflowRun.id == workflow_run_id))
+        wf = session.scalar(
+            select(WorkflowRun)
+            .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                VideoProject.organization_id == request.organization_id,
+            )
+            .with_for_update()
+        )
         if wf is None:
             raise LookupError("Workflow run not found")
+        if (getattr(wf, "input_payload", None) or {}).get("production_intake") is True:
+            raise WorkflowStateConflict("Use the Production workflow to review or republish this run")
+        if wf.state not in (WorkflowState.FAILED.value, WorkflowState.PUBLISHED.value):
+            raise WorkflowStateConflict(f"Cannot revert workflow in state {wf.state} to APPROVED")
+
+        verify_approved_export_for_publish(session, wf, request.organization_id, lock_approval=True)
 
         wf.state = WorkflowState.APPROVED.value
         wf.failure_code = None
@@ -2687,10 +2869,14 @@ def revert_to_queue(
         )
     except HTTPException:
         raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    except WorkflowStateConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
 class ReportWorkflowFailureRequest(BaseModel):
     organization_id: uuid.UUID
     error: str
@@ -2704,12 +2890,33 @@ class ReportWorkflowFailureRequest(BaseModel):
 def report_workflow_failure(
     workflow_run_id: uuid.UUID,
     request: ReportWorkflowFailureRequest,
+    identity: VerifiedIdentity = Depends(require_identity),
     session: Session = Depends(get_session),
 ) -> WorkflowTransitionResponse:
-    """Worker intake boundary: Mark workflow run as FAILED with error description."""
-    wf = session.scalar(select(WorkflowRun).where(WorkflowRun.id == workflow_run_id))
+    """Authorized boundary: Mark workflow run as FAILED with error description."""
+    try:
+        AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
+            identity.subject, request.organization_id, Permission.WORKFLOW_ADVANCE, identity.email
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
+
+    wf = session.scalar(
+        select(WorkflowRun)
+        .join(VideoProject, VideoProject.id == WorkflowRun.project_id)
+        .where(
+            WorkflowRun.id == workflow_run_id,
+            VideoProject.organization_id == request.organization_id,
+        )
+        .with_for_update()
+    )
     if wf is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found")
+    if wf.state in (WorkflowState.PUBLISHED.value, WorkflowState.CANCELED.value):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot mark a terminal workflow in state {wf.state} as FAILED",
+        )
 
     wf.state = WorkflowState.FAILED.value
     wf.failure_code = request.error[:255]
@@ -2937,7 +3144,19 @@ class BulkDeleteWorkflowResponse(BaseModel):
     failures: list[BulkDeleteWorkflowFailure] = Field(default_factory=list)
 
 
-_ACTIVE_DELETE_STATES = frozenset({"QUEUED", "PLANNING", "SCRIPT", "COMPOSITING", "RENDERING"})
+_ACTIVE_DELETE_STATES = frozenset(
+    {
+        "QUEUED",
+        "PLANNING",
+        "SCRIPT",
+        "SCRIPTED",
+        "STORYBOARDED",
+        "ASSETS_READY",
+        "COMPOSITING",
+        "RENDERING",
+        "QA_PENDING",
+    }
+)
 
 
 class WorkflowStorageCleanupError(RuntimeError):
@@ -2962,11 +3181,17 @@ def _get_deletable_workflow(
     )
     if run is None:
         raise LookupError("Workflow run not found")
+    if run.state in _NON_DELETABLE_PUBLISH_STATES:
+        raise ValueError(
+            f"Cannot delete workflow in state '{run.state}'. Approved or publishing workflows must be canceled or reconciled first."
+        )
     if not force and run.state in _ACTIVE_DELETE_STATES:
         raise ValueError(
             f"Cannot delete workflow in active state '{run.state}'. "
             "Cancel the workflow first before deleting."
         )
+    if isinstance(getattr(run, "id", None), uuid.UUID) and _has_active_publication_attempt(session, run.id):
+        raise ValueError("Cannot delete workflow while a publication attempt is active or awaiting reconciliation.")
     return run
 
 
@@ -3022,7 +3247,7 @@ def delete_workflow(
     """
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_DELETE
+            identity.subject, organization_id, Permission.WORKFLOW_DELETE, identity.email
         )
         run = _get_deletable_workflow(
             session,
@@ -3075,7 +3300,7 @@ def cancel_single_workflow(
     """
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_ADVANCE
+            identity.subject, organization_id, Permission.WORKFLOW_ADVANCE, identity.email
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc
@@ -3087,18 +3312,35 @@ def cancel_single_workflow(
             VideoProject.organization_id == organization_id,
             WorkflowRun.id == workflow_run_id,
         )
+        .with_for_update()
     )
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow run not found")
 
-    if run.state not in ("CANCELED", "PUBLISHED"):
-        old_state = run.state
-        run.state = "CANCELED"
-        session.commit()
-        _bg_logger.info(
-            "[cancel_single_workflow] Workflow %s changed from %s to CANCELED by %s for org %s",
-            workflow_run_id, old_state, identity.subject, organization_id,
+    if run.state == WorkflowState.PUBLISHED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot cancel a workflow that is already PUBLISHED",
         )
+    if run.state == WorkflowState.PUBLISHING.value or _has_active_publication_attempt(session, run.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot cancel a workflow while publication is in flight or awaiting reconciliation",
+        )
+    if run.state == WorkflowState.CANCELED.value:
+        return CancelWorkflowResponse(
+            workflow_run_id=workflow_run_id,
+            state=run.state,
+            message=f"Workflow {workflow_run_id} đã ở trạng thái hủy.",
+        )
+
+    old_state = run.state
+    run.state = WorkflowState.CANCELED.value
+    session.commit()
+    _bg_logger.info(
+        "[cancel_single_workflow] Workflow %s changed from %s to CANCELED by %s for org %s",
+        workflow_run_id, old_state, identity.subject, organization_id,
+    )
 
     return CancelWorkflowResponse(
         workflow_run_id=workflow_run_id,
@@ -3136,7 +3378,7 @@ def bulk_delete_workflows(
 
     try:
         AuthorizeOrganization(SqlAlchemyOrganizationMembershipRepository(session)).require(
-            identity.subject, organization_id, Permission.WORKFLOW_DELETE
+            identity.subject, organization_id, Permission.WORKFLOW_DELETE, identity.email
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization permission denied") from exc

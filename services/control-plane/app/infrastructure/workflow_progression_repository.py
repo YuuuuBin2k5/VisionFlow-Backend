@@ -338,52 +338,13 @@ class SqlAlchemyWorkflowProgressionRepository:
                     ))):
                 raise WorkflowStateConflict("Production publication requires a verified approval receipt")
         else:
-            if approval is None:
-                revoked = self._session.scalar(
-                    select(PublishApproval).where(
-                        PublishApproval.workflow_run_id == workflow_run.id,
-                        PublishApproval.decision == "revoked",
-                    )
-                )
-                if revoked is not None:
-                    raise WorkflowStateConflict(
-                        "STALE_APPROVAL: Rendered MP4 changed after approval; re-approve before publishing"
-                    )
-                raise WorkflowStateConflict("PUBLISHING requires an approved final export")
-            if asset is None or asset.workflow_run_id != workflow_run.id:
-                raise WorkflowStateConflict("PUBLISHING requires an approved final export")
-            # Verify non-production approval still matches the current export checksum & asset.
-            approval_step = self._session.scalar(
-                select(WorkflowStep).where(
-                    WorkflowStep.workflow_run_id == workflow_run.id,
-                    WorkflowStep.step_key == "approval",
-                )
+            asset = verify_approved_export_for_publish(
+                self._session,
+                workflow_run,
+                lock_approval=True,
+                preloaded_approval=approval,
+                preloaded_asset=asset,
             )
-            recorded_sha = (
-                (approval_step.output_payload or {}).get("approved_artifact_sha256")
-                if approval_step is not None and isinstance(approval_step.output_payload, dict)
-                else None
-            )
-            if recorded_sha and (asset.checksum_sha256 or "").lower() != str(recorded_sha).lower():
-                raise WorkflowStateConflict(
-                    "STALE_APPROVAL: Rendered MP4 checksum changed after approval; re-approve before publishing"
-                )
-            latest_export = self._session.scalar(
-                select(MediaAsset)
-                .where(
-                    MediaAsset.workflow_run_id == workflow_run.id,
-                    MediaAsset.media_kind.in_(["final_export", "video", "rendered_video", "export"]),
-                )
-                .order_by(MediaAsset.created_at.desc(), MediaAsset.id.desc())
-                .limit(1)
-            )
-            if latest_export is not None and (
-                latest_export.id != asset.id
-                or (latest_export.checksum_sha256 or "").lower() != (asset.checksum_sha256 or "").lower()
-            ):
-                raise WorkflowStateConflict(
-                    "STALE_APPROVAL: A newer rendered video exists; re-approve before publishing"
-                )
 
         if asset is None or asset.workflow_run_id != workflow_run.id:
             raise WorkflowStateConflict("PUBLISHING requires an approved final export")
@@ -460,6 +421,102 @@ class SqlAlchemyWorkflowProgressionRepository:
                 trace_id=command.trace_id,
             )
         )
+
+
+def verify_approved_export_for_publish(
+    session: Session,
+    workflow_run: WorkflowRun,
+    organization_id: uuid.UUID | None = None,
+    *,
+    expected_revision: int | None = None,
+    expected_artifact_sha256: str | None = None,
+    lock_approval: bool = True,
+    preloaded_approval: PublishApproval | None = None,
+    preloaded_asset: MediaAsset | None = None,
+) -> MediaAsset:
+    """Verify an active, unsuperseded PublishApproval and optional revision/SHA-256 binding."""
+    approval = preloaded_approval
+    if approval is None:
+        approval_query = select(PublishApproval).where(
+            PublishApproval.workflow_run_id == workflow_run.id,
+            PublishApproval.decision == "approved",
+        )
+        if lock_approval:
+            approval_query = approval_query.with_for_update()
+        approval = session.scalar(approval_query)
+
+    if approval is None:
+        revoked = session.scalar(
+            select(PublishApproval).where(
+                PublishApproval.workflow_run_id == workflow_run.id,
+                PublishApproval.decision == "revoked",
+            )
+        )
+        if revoked is not None:
+            raise WorkflowStateConflict(
+                "STALE_APPROVAL: Rendered MP4 changed after approval; re-approve before publishing"
+            )
+        raise WorkflowStateConflict("PUBLISHING requires an approved final export")
+
+    asset = preloaded_asset if preloaded_asset is not None else session.get(MediaAsset, approval.export_asset_id)
+    if (
+        asset is None
+        or asset.workflow_run_id != workflow_run.id
+        or (organization_id is not None and asset.organization_id != organization_id)
+    ):
+        raise WorkflowStateConflict("PUBLISHING requires an approved final export")
+
+    approval_step = session.scalar(
+        select(WorkflowStep).where(
+            WorkflowStep.workflow_run_id == workflow_run.id,
+            WorkflowStep.step_key == "approval",
+        )
+    )
+    recorded_sha = (
+        (approval_step.output_payload or {}).get("approved_artifact_sha256")
+        if approval_step is not None and isinstance(approval_step.output_payload, dict)
+        else None
+    )
+    actual_sha = (asset.checksum_sha256 or "").lower()
+    if recorded_sha and actual_sha != str(recorded_sha).lower():
+        raise WorkflowStateConflict(
+            "STALE_APPROVAL: Rendered MP4 checksum changed after approval; re-approve before publishing"
+        )
+
+    latest_export = session.scalar(
+        select(MediaAsset)
+        .where(
+            MediaAsset.workflow_run_id == workflow_run.id,
+            MediaAsset.media_kind.in_(["final_export", "video", "rendered_video", "export"]),
+        )
+        .order_by(MediaAsset.created_at.desc(), MediaAsset.id.desc())
+        .limit(1)
+    )
+    if latest_export is not None and (
+        latest_export.id != asset.id
+        or (latest_export.checksum_sha256 or "").lower() != actual_sha
+    ):
+        raise WorkflowStateConflict(
+            "STALE_APPROVAL: A newer rendered video exists; re-approve before publishing"
+        )
+
+    if expected_artifact_sha256 is not None and expected_artifact_sha256.strip():
+        if not actual_sha or expected_artifact_sha256.strip().lower() != actual_sha:
+            raise WorkflowStateConflict(
+                "STALE_PUBLISH: Approved MP4 checksum does not match; refresh before publishing"
+            )
+
+    actual_rev = (
+        (asset.metadata_json or {}).get("review_revision")
+        if isinstance(asset.metadata_json, dict)
+        else None
+    )
+    if expected_revision is not None and isinstance(actual_rev, int) and expected_revision != actual_rev:
+        raise WorkflowStateConflict(
+            "STALE_PUBLISH: Approved revision does not match; refresh before publishing"
+        )
+
+    return asset
 
 
 def _step_key_for(target_state: WorkflowState) -> str:
